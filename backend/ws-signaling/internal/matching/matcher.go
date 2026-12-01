@@ -365,12 +365,20 @@ func (m *Matcher) CreateMatch(ctx context.Context, share *models.ShareRequest, l
 
 // notifyMatch sends match notification to both parties
 func (m *Matcher) notifyMatch(call *models.ActiveCall) {
-	// TODO: Generate TURN credentials
-	turnServers := []models.TurnServer{
-		{
-			URLs: []string{"stun:stun.l.google.com:19302"},
-		},
-	}
+	// Each side gets its own credential: the username carries the account id, so an
+	// allocation in coturn's log traces back to whoever made it, and one expiring does
+	// not take the other down.
+	//
+	// This used to be `// TODO: Generate TURN credentials` above a hardcoded STUN-only
+	// list, which is why automatically matched calls dropped the instant they
+	// connected. With no relay offered, ICE fails for any pair that cannot reach each
+	// other directly — carrier NAT, mobile data, a WiFi with client isolation — and the
+	// app maps WebRTCState.FAILED to CallState.ENDED and leaves the call screen. The
+	// server side was never the problem: coturn works, and the accept-preview path in
+	// hub.go has always sent proper credentials. This path simply never told the phones
+	// the relay existed.
+	sharerTurn := m.hub.TurnServersFor(call.SharerID)
+	listenerTurn := m.hub.TurnServersFor(call.ListenerID)
 
 	// Notify sharer
 	sharerMsg := models.Message{
@@ -380,7 +388,7 @@ func (m *Matcher) notifyMatch(call *models.ActiveCall) {
 			SharerID:    call.SharerID,
 			ListenerID:  call.ListenerID,
 			Role:        "sharer",
-			TurnServers: turnServers,
+			TurnServers: sharerTurn,
 		},
 	}
 	m.hub.SendToClient(call.SharerID, sharerMsg)
@@ -393,7 +401,7 @@ func (m *Matcher) notifyMatch(call *models.ActiveCall) {
 			SharerID:    call.SharerID,
 			ListenerID:  call.ListenerID,
 			Role:        "listener",
-			TurnServers: turnServers,
+			TurnServers: listenerTurn,
 		},
 	}
 	m.hub.SendToClient(call.ListenerID, listenerMsg)

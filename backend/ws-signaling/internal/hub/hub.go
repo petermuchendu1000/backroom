@@ -212,6 +212,17 @@ func (h *Hub) handlePing(client *Client) {
 // STUN alone degrades to direct connections only — calls between peers behind
 // symmetric NAT will fail, which is visible and correct, rather than failing later
 // with a credential error nobody can read.
+// TurnServersFor is turnServersFor, exported for the matcher.
+//
+// The matcher lives in another package and builds its own matchMade payloads, so
+// without this it had no way to reach the credential minting and shipped a hardcoded
+// STUN-only list instead. Both paths must hand peers the same thing: a matchMade
+// without a TURN server is a call that fails for every pair of peers who cannot reach
+// each other directly.
+func (h *Hub) TurnServersFor(userID string) []models.TurnServer {
+	return h.turnServersFor(userID)
+}
+
 func (h *Hub) turnServersFor(userID string) []models.TurnServer {
 	stun := models.TurnServer{URLs: []string{"stun:stun.l.google.com:19302"}}
 
