@@ -29,9 +29,24 @@ redis_data/
 # Secrets (never commit)
 firebase-service-account.json
 *firebase-adminsdk*
-google-services.json
 *.pem
 *.key
+
+# google-services.json was listed above as a secret. It is not one: it is Firebase
+# CLIENT configuration, compiled into every APK and extractable from any copy of one.
+# What it holds — project id, app id, and an API key restricted by package name and
+# signing certificate — is public by design. The service account key is the secret, and
+# that stays ignored above.
+#
+# Ignoring it had a cost: a fresh clone could not build at all. The Google Services
+# Gradle plugin fails at processDebugGoogleServices before compiling a line, because
+# the file exists on no machine but the one that created it.
+#
+# The committed app/google-services.json is therefore a placeholder — project_id
+# "local-build-only-not-a-real-project" — which is enough for the plugin to run and
+# for the project to compile. Push notifications need the real file from the Firebase
+# console; see docs/11_RELEASE_AND_DISTRIBUTION.md. Replacing it leaves a modified
+# tracked file, which is the point: it is visible rather than invisible.
 
 # Release signing. The keystore IS the app's identity: anyone holding it can ship an
 # update that Android accepts as genuine. It is backed up outside the repository, and
