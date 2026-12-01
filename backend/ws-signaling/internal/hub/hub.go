@@ -285,9 +285,26 @@ func (h *Hub) handleShareRequest(client *Client, payload interface{}) {
 	topic, _ := payloadMap["topic"].(string)
 	tone, _ := payloadMap["tone"].(string)
 	intent, _ := payloadMap["intent"].(string)
-	duration := 10
+	// Duration comes straight off the wire and was never checked. The app offers 5,
+	// 10, 15 and 30 (SelectDurationScreen.kt:42-45, 30 being the premium tier), so
+	// anything outside that is either a client bug or a crafted message.
+	//
+	// It matters more than it looks. The client's countdown is
+	// `remainingSeconds = durationMinutes * 60`, and the timer is
+	// `while (remainingSeconds > 0) { ... }` followed unconditionally by endCall()
+	// (InCallScreen.kt:203-215). A zero or negative duration skips the loop entirely
+	// and ends the call on the first frame — indistinguishable, from the outside, from
+	// the missing-TURN failure, and it would have been diagnosed as the same bug.
+	// Clamping here fixes it for every client at once, including ones already
+	// installed.
+	duration := defaultDurationMinutes
 	if d, ok := payloadMap["duration"].(float64); ok {
 		duration = int(d)
+	}
+	if clamped := clampDuration(duration); clamped != duration {
+		log.Printf("   ⚠️ duration %d outside [%d,%d] — clamping to %d",
+			duration, minDurationMinutes, maxDurationMinutes, clamped)
+		duration = clamped
 	}
 
 	// Remove sharer from available listeners (they can't listen while sharing)

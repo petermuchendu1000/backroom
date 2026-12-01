@@ -355,16 +355,54 @@ func (m *Matcher) CreateMatch(ctx context.Context, share *models.ShareRequest, l
 	// Delete share from queue
 	m.redis.DeleteShare(ctx, share.ID)
 
-	// Notify both parties
-	m.notifyMatch(call)
+	// Notify both parties. The share carries topic, intent and duration, and is still
+	// in hand here — it is deleted from the queue above, but only from Redis.
+	m.notifyMatch(call, share)
 
 	log.Printf("✅ Match created: call=%s, sharer=%s, listener=%s", callID, share.SharerID, listenerID)
 
 	return call, nil
 }
 
+// buildMatchMadeMessages produces the two matchMade messages for a match.
+//
+// Pure: no I/O, no clock, no hub. Everything it needs is an argument. Both bugs this
+// function now guards against were missing payload fields — no TURN servers, then no
+// topic, intent or duration — and neither was catchable without a live hub and two
+// connected sockets. Separated out so a test can assert on the payload directly.
+//
+// `share` is the one the match was made from, already held by the caller, so the
+// duration costs a pointer rather than a Redis round trip.
+func buildMatchMadeMessages(
+	call *models.ActiveCall,
+	share *models.ShareRequest,
+	sharerTurn, listenerTurn []models.TurnServer,
+) (sharerMsg, listenerMsg models.Message) {
+	// Mirrors the accept-preview path in hub.go, which has always sent all three.
+	// Intent is the share's preview text, as there.
+	base := models.MatchMadePayload{
+		CallID:          call.ID,
+		SharerID:        call.SharerID,
+		ListenerID:      call.ListenerID,
+		Topic:           share.Topic,
+		Intent:          share.PreviewText,
+		DurationMinutes: share.DurationMinutes,
+	}
+
+	sharerPayload := base
+	sharerPayload.Role = "sharer"
+	sharerPayload.TurnServers = sharerTurn
+
+	listenerPayload := base
+	listenerPayload.Role = "listener"
+	listenerPayload.TurnServers = listenerTurn
+
+	return models.Message{Type: models.MsgTypeMatchMade, Payload: sharerPayload},
+		models.Message{Type: models.MsgTypeMatchMade, Payload: listenerPayload}
+}
+
 // notifyMatch sends match notification to both parties
-func (m *Matcher) notifyMatch(call *models.ActiveCall) {
+func (m *Matcher) notifyMatch(call *models.ActiveCall, share *models.ShareRequest) {
 	// Each side gets its own credential: the username carries the account id, so an
 	// allocation in coturn's log traces back to whoever made it, and one expiring does
 	// not take the other down.
@@ -380,30 +418,9 @@ func (m *Matcher) notifyMatch(call *models.ActiveCall) {
 	sharerTurn := m.hub.TurnServersFor(call.SharerID)
 	listenerTurn := m.hub.TurnServersFor(call.ListenerID)
 
-	// Notify sharer
-	sharerMsg := models.Message{
-		Type: models.MsgTypeMatchMade,
-		Payload: models.MatchMadePayload{
-			CallID:      call.ID,
-			SharerID:    call.SharerID,
-			ListenerID:  call.ListenerID,
-			Role:        "sharer",
-			TurnServers: sharerTurn,
-		},
-	}
-	m.hub.SendToClient(call.SharerID, sharerMsg)
+	sharerMsg, listenerMsg := buildMatchMadeMessages(call, share, sharerTurn, listenerTurn)
 
-	// Notify listener
-	listenerMsg := models.Message{
-		Type: models.MsgTypeMatchMade,
-		Payload: models.MatchMadePayload{
-			CallID:      call.ID,
-			SharerID:    call.SharerID,
-			ListenerID:  call.ListenerID,
-			Role:        "listener",
-			TurnServers: listenerTurn,
-		},
-	}
+	m.hub.SendToClient(call.SharerID, sharerMsg)
 	m.hub.SendToClient(call.ListenerID, listenerMsg)
 }
 
