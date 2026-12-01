@@ -8,6 +8,20 @@ import FAQList from "@/components/FAQList";
 import { questions } from "./faq-content";
 import styles from "./landing.module.css";
 
+/**
+ * Where the signed APK is served from — see docs/11_RELEASE_AND_DISTRIBUTION.md.
+ *
+ * Read as a literal `process.env.NEXT_PUBLIC_…` because Next inlines these at build
+ * time by textual substitution; a dynamic lookup such as process.env[name] is not
+ * replaced and would be undefined in the browser.
+ *
+ * Unset, the section keeps saying "coming soon". That is deliberate: this site is a
+ * static export, so a hardcoded link would ship and 404 for everyone until an APK
+ * actually exists at the other end. Setting the variable at build time is what turns
+ * the download on.
+ */
+const apkUrl = process.env.NEXT_PUBLIC_APK_URL;
+
 const description =
   "Talk for a few minutes with a volunteer listener on Ongero. Share what’s on your mind, at your own pace. No account needed.";
 
@@ -187,7 +201,20 @@ export default function Home() {
             <span className={styles.launchIcon}><Smartphone size={27} aria-hidden="true" /></span>
             <div>
               <h2 id="download-title">Get Ongero for Android.</h2>
-              <p>Coming soon to Google Play.</p>
+              {apkUrl ? (
+                <>
+                  <p>
+                    Download it straight to your phone. Android will warn you that the app
+                    came from outside the Play Store — that is expected, and you can carry
+                    on. You may need to allow your browser to install apps once.
+                  </p>
+                  <div className={styles.actions}>
+                    <a className={styles.primary} href={apkUrl}>Download for Android</a>
+                  </div>
+                </>
+              ) : (
+                <p>Coming soon to Google Play.</p>
+              )}
             </div>
           </div>
           <div className={styles.supportStrip}>

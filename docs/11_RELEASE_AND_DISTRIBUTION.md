@@ -186,12 +186,39 @@ the real path including the certificate.
 
 ---
 
-## 8. The download page
+## 8. Turn the download on
 
-Link to `https://dl.ongero.com/ongero.apk`, and **explain the warning**. Android shows
-"this type of file can harm your device" for every sideloaded APK, and the installer
-requires the browser to be granted "install unknown apps". Most people stop at that
-screen unless the page tells them in advance what they will see and that it is expected.
+The landing page's download section is driven by one build-time variable. Unset — which
+is how it ships — it reads "Coming soon to Google Play" and offers no link. Set, it
+renders a Download for Android button pointing at the URL you give it.
+
+```bash
+NEXT_PUBLIC_APK_URL=https://dl.ongero.com/ongero.apk
+```
+
+On Cloudflare Pages that goes in the project's **Settings → Environment variables**
+for the production environment, then redeploy. Locally:
+
+```bash
+cd website && NEXT_PUBLIC_APK_URL=https://dl.ongero.com/ongero.apk npx next build
+```
+
+It is a variable rather than a hardcoded link because this site is a static export:
+the link is baked into HTML at build time, so hardcoding it would publish a 404 for
+everyone between the site deploying and the APK existing. `next build` inlines
+`NEXT_PUBLIC_*` by textual substitution, so the value is frozen at build time — change
+it and you must rebuild.
+
+Verify after deploying:
+
+```bash
+curl -s https://ongero.com/ | grep -o 'href="[^"]*ongero.apk"'
+```
+
+**The copy explains the warning, and that matters.** Android shows "this type of file
+can harm your device" for every sideloaded APK, and the installer needs the browser to
+be granted "install unknown apps" first. Most people stop at that screen unless the
+page has told them in advance what they will see and that it is expected.
 
 ---
 
