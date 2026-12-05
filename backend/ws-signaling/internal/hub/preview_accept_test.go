@@ -235,8 +235,16 @@ func TestHandleShareRequest_NormalizesTheModeBeforeStoringIt(t *testing.T) {
 			if err := json.Unmarshal([]byte(raw), &stored); err != nil {
 				t.Fatalf("stored share undecodable: %v", err)
 			}
+			// Asserted on the raw field, not through CallMode(). The accessor
+			// normalizes a second time, so asserting through it passes whether or
+			// not handleShareRequest normalized at all — a mutant that stored the
+			// mode verbatim survived exactly that mistake. What is written to Redis
+			// is what any future reader sees, accessor or not.
+			if stored.Mode != want {
+				t.Errorf("sent mode %q, Redis holds %q, want %q", sent, stored.Mode, want)
+			}
 			if stored.CallMode() != want {
-				t.Errorf("sent mode %q, stored %q, want %q", sent, stored.Mode, want)
+				t.Errorf("sent mode %q, CallMode() = %q, want %q", sent, stored.CallMode(), want)
 			}
 		})
 	}
