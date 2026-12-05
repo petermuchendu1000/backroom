@@ -6,6 +6,8 @@ import com.ongero.app.data.api.ApiClient
 import com.ongero.app.data.api.ApiResult
 import com.ongero.app.data.api.SessionManager
 import com.ongero.app.data.api.SharedPrefsTokenStore
+import com.ongero.app.data.chat.ChatCodec
+import com.ongero.app.data.chat.ChatWire
 import com.ongero.app.data.webrtc.WebRTCManager
 import com.ongero.app.data.webrtc.WebRTCState
 import kotlinx.coroutines.CoroutineExceptionHandler
@@ -19,6 +21,22 @@ import kotlinx.coroutines.launch
 import org.webrtc.IceCandidate
 import org.webrtc.SessionDescription
 import java.util.UUID
+
+/**
+ * One line of a Quiet Mode conversation.
+ *
+ * [delivered] is false when the data channel refused the frame. The UI shows that
+ * line as unsent rather than as sent, because a message rendered in the transcript
+ * that never left the phone is worse than no message: the person believes they have
+ * said something they have not.
+ */
+data class ChatMessage(
+    val id: Long,
+    val text: String,
+    val fromMe: Boolean,
+    val atMillis: Long,
+    val delivered: Boolean = true,
+)
 
 /**
  * Call Manager - Singleton that manages the signaling client and call state
@@ -136,6 +154,41 @@ object CallManager {
     // Current call intent
     private val _currentCallIntent = MutableStateFlow<String?>(null)
     val currentCallIntent: StateFlow<String?> = _currentCallIntent.asStateFlow()
+
+    // ── Quiet Mode ─────────────────────────────────────────────────────────────
+
+    /**
+     * Whether this call is spoken or typed.
+     *
+     * The in-call screen reads this to decide what to show, and initializeWebRTC
+     * reads it to decide whether to open a microphone at all. Set from matchMade —
+     * the server's word, which both phones get identically — and reset to VOICE when
+     * a call ends so a later voice call never inherits it.
+     */
+    private val _currentCallMode = MutableStateFlow(CallMode.VOICE)
+    val currentCallMode: StateFlow<CallMode> = _currentCallMode.asStateFlow()
+
+    /**
+     * The conversation so far, oldest first.
+     *
+     * Held here and nowhere else: not persisted, not sent to the server, and dropped
+     * when the call ends, which is the same promise the product makes about voice.
+     */
+    private val _chatMessages = MutableStateFlow<List<ChatMessage>>(emptyList())
+    val chatMessages: StateFlow<List<ChatMessage>> = _chatMessages.asStateFlow()
+
+    /** True while the channel can actually carry a message. */
+    private val _chatReady = MutableStateFlow(false)
+    val chatReady: StateFlow<Boolean> = _chatReady.asStateFlow()
+
+    /** True while the other person is composing. */
+    private val _remoteTyping = MutableStateFlow(false)
+    val remoteTyping: StateFlow<Boolean> = _remoteTyping.asStateFlow()
+
+    /** What we last told the other side, so we only send on a change. */
+    private var lastSentTyping = false
+
+    private var nextChatId = 0L
 
     // Incoming preview (for listener)
     private val _incomingPreview = MutableStateFlow<SignalingMessage.IncomingPreview?>(null)
@@ -332,7 +385,7 @@ object CallManager {
      * Initialize WebRTC for a call
      * IMPORTANT: WebRTC must be initialized on the main thread
      */
-    private fun initializeWebRTC(turnServers: List<TurnServer>, isInitiator: Boolean) {
+    private fun initializeWebRTC(turnServers: List<TurnServer>, isInitiator: Boolean, textOnly: Boolean) {
         val callId = _currentCallId.value
         Log.d(TAG, "═══════════════════════════════════════════════════")
         Log.d(TAG, "🎬 initializeWebRTC CALLED")
@@ -389,9 +442,12 @@ object CallManager {
                         Log.d(TAG, "🔊 WebRTC state changed: $state")
                         _webRTCState.value = state
 
-                        // When connected, verify audio setup
+                        // When connected, verify audio setup. verifyAudioSetup knows
+                        // about Quiet Mode and checks the chat channel instead; it
+                        // must not run the audio checks on a call with no audio,
+                        // because one of them seizes the device's audio mode.
                         if (state == WebRTCState.CONNECTED) {
-                            Log.d(TAG, "🔊 WebRTC CONNECTED - verifying audio setup...")
+                            Log.d(TAG, "🔊 WebRTC CONNECTED - verifying setup...")
                             kotlinx.coroutines.delay(500) // Wait a bit for audio to initialize
                             _webRTCManager?.verifyAudioSetup()
                             _webRTCManager?.logStats()
@@ -435,9 +491,22 @@ object CallManager {
                     }
                 }
 
+                // Quiet Mode: collect what arrives on the data channel, and track
+                // whether it can carry anything. Launched before createPeerConnection
+                // so no frame can arrive before there is a collector — the flow has
+                // no replay, so anything emitted into an empty collector set is gone.
+                if (textOnly) {
+                    launch {
+                        _webRTCManager?.incomingChat?.collect { frame -> receiveChatFrame(frame) }
+                    }
+                    launch {
+                        _webRTCManager?.chatReady?.collect { ready -> _chatReady.value = ready }
+                    }
+                }
+
                 // Create peer connection on main thread
                 Log.d(TAG, "🔌 Creating peer connection...")
-                _webRTCManager?.createPeerConnection(turnServers, isInitiator)
+                _webRTCManager?.createPeerConnection(turnServers, isInitiator, textOnly)
 
                 // Mark initialization complete
                 lastInitializedCallId = _currentCallId.value
@@ -576,8 +645,14 @@ object CallManager {
     /**
      * Submit a share request (sharer looking for listener)
      */
-    fun submitShare(topic: String, tone: String, intent: String, duration: Int) {
-        Log.d(TAG, "Submitting share: $topic, $tone, $duration min")
+    fun submitShare(
+        topic: String,
+        tone: String,
+        intent: String,
+        duration: Int,
+        mode: CallMode = CallMode.VOICE,
+    ) {
+        Log.d(TAG, "Submitting share: $topic, $tone, $duration min, ${mode.wire}")
 
         // Clear any previous expiration reason
         _shareExpiredReason.value = null
@@ -590,8 +665,12 @@ object CallManager {
         _currentCallDuration.value = duration
         _currentCallTopic.value = topic
         _currentCallIntent.value = intent
+        // Provisional. matchMade carries the server's word on the mode, and that is
+        // what both phones act on — this only keeps the waiting screen honest about
+        // what was asked for.
+        _currentCallMode.value = mode
 
-        signalingClient.submitShareRequest(topic, tone, intent, duration)
+        signalingClient.submitShareRequest(topic, tone, intent, duration, mode)
     }
 
     /**
@@ -617,7 +696,8 @@ object CallManager {
             _currentCallDuration.value = preview.durationMinutes
             _currentCallTopic.value = preview.topic
             _currentCallIntent.value = preview.previewText
-            Log.d(TAG, "   Stored call params: duration=${preview.durationMinutes}, topic=${preview.topic}")
+            _currentCallMode.value = preview.mode
+            Log.d(TAG, "   Stored call params: duration=${preview.durationMinutes}, topic=${preview.topic}, mode=${preview.mode.wire}")
 
             signalingClient.acceptPreview(preview.shareId)
             Log.d(TAG, "   Sent preview_accept to server")
@@ -681,6 +761,7 @@ object CallManager {
                 Log.d(TAG, "   Call ID: ${message.callId}")
                 Log.d(TAG, "   Role: ${message.role}")
                 Log.d(TAG, "   Duration: ${message.durationMinutes} min")
+                Log.d(TAG, "   Mode: ${message.mode.wire}")
                 Log.d(TAG, "   Topic: ${message.topic}")
                 Log.d(TAG, "   Intent: ${message.intent}")
                 Log.d(TAG, "   TURN servers: ${message.turnServers.size}")
@@ -707,6 +788,17 @@ object CallManager {
                 // Update call parameters from match - these override any previously set values
                 Log.d(TAG, "   Step 5: Updating call parameters")
                 _currentCallDuration.value = message.durationMinutes
+                // The server's word, and both phones were sent the same value. A
+                // sharer's provisional choice does not override it: if the two
+                // disagreed, one side would talk into a call the other was typing
+                // into, with nothing to tell either of them why.
+                _currentCallMode.value = message.mode
+                // A fresh conversation. Clearing here rather than only on end means
+                // a second call never opens showing the last one's messages.
+                _chatMessages.value = emptyList()
+                _remoteTyping.value = false
+                _chatReady.value = false
+                lastSentTyping = false
                 if (!message.topic.isNullOrEmpty()) {
                     _currentCallTopic.value = message.topic
                 }
@@ -733,8 +825,9 @@ object CallManager {
 
                 // Initialize WebRTC - sharer initiates, listener waits
                 val isInitiator = message.role == "sharer"
-                Log.d(TAG, "🎬 Step 7: Calling initializeWebRTC(isInitiator=$isInitiator)")
-                initializeWebRTC(turnServers, isInitiator)
+                val textOnly = message.mode == CallMode.TEXT
+                Log.d(TAG, "🎬 Step 7: Calling initializeWebRTC(isInitiator=$isInitiator, textOnly=$textOnly)")
+                initializeWebRTC(turnServers, isInitiator, textOnly)
                 Log.d(TAG, "   ✓ initializeWebRTC launched")
             }
 
@@ -814,6 +907,8 @@ object CallManager {
                 synchronized(pendingIceCandidates) {
                     pendingIceCandidates.clear()
                 }
+
+                clearChat()
             }
 
             is SignalingMessage.RemoteMuteState -> {
@@ -829,6 +924,93 @@ object CallManager {
                 Log.d(TAG, "❓ Unhandled message type: ${message::class.simpleName}")
             }
         }
+    }
+
+    // ═══════════════════════════════════════════════════════════════════════════
+    // QUIET MODE
+    // ═══════════════════════════════════════════════════════════════════════════
+
+    /**
+     * Sends what the person typed, and reports whether it actually left the phone.
+     *
+     * The message is appended to the transcript either way, but marked undelivered
+     * when the channel refused it. Hiding a failed message would be worse — the
+     * person would retype it, not knowing whether the first one landed — and showing
+     * it as sent would be a lie about the one thing that matters here.
+     *
+     * Returns false if there was nothing to send, or if it could not be sent.
+     */
+    fun sendChatMessage(raw: String): Boolean {
+        val text = ChatCodec.prepare(raw) ?: return false
+
+        val webrtc = _webRTCManager
+        val sent = webrtc?.sendChat(ChatWire.Said(text)) ?: false
+        if (webrtc == null) {
+            Log.e(TAG, "❌ sendChatMessage with no WebRTCManager — the message was NOT sent")
+        }
+
+        _chatMessages.value = _chatMessages.value + ChatMessage(
+            id = nextChatId++,
+            text = text,
+            fromMe = true,
+            atMillis = System.currentTimeMillis(),
+            delivered = sent,
+        )
+
+        // Sending ends composing. Told explicitly rather than left to time out,
+        // or the other person keeps seeing "typing…" under a message that has
+        // already arrived.
+        setTyping(false)
+
+        return sent
+    }
+
+    /**
+     * Tells the other side whether this person is composing.
+     *
+     * Only on a change: the composer calls this on every keystroke, and a frame per
+     * keystroke is a frame per keystroke across a TURN relay on mobile data.
+     */
+    fun setTyping(active: Boolean) {
+        if (active == lastSentTyping) return
+        lastSentTyping = active
+        _webRTCManager?.sendChat(ChatWire.Typing(active))
+    }
+
+    private fun receiveChatFrame(frame: ChatWire) {
+        when (frame) {
+            is ChatWire.Said -> {
+                // Their message has arrived, so they have stopped composing —
+                // whether or not a typing-off frame follows, and it may not if
+                // their app closed mid-sentence.
+                _remoteTyping.value = false
+                _chatMessages.value = _chatMessages.value + ChatMessage(
+                    id = nextChatId++,
+                    text = frame.text,
+                    fromMe = false,
+                    atMillis = System.currentTimeMillis(),
+                )
+                Log.d(TAG, "💬 message received (${frame.text.length} chars)")
+            }
+
+            is ChatWire.Typing -> _remoteTyping.value = frame.active
+        }
+    }
+
+    /**
+     * Drops everything said in this call.
+     *
+     * Ongero keeps no recording of a voice call, and a typed one is held to the same
+     * promise: the transcript lives in memory for the length of the call and nowhere
+     * else. Called from both endCall and the callEnded handler, because a call can
+     * end from either side.
+     */
+    private fun clearChat() {
+        _chatMessages.value = emptyList()
+        _remoteTyping.value = false
+        _chatReady.value = false
+        _currentCallMode.value = CallMode.VOICE
+        lastSentTyping = false
     }
 
     /**
@@ -958,6 +1140,7 @@ object CallManager {
         _matchInfo.value = null
         _isMuted.value = false
         _isRemoteMuted.value = false
+        clearChat()
         Log.d(TAG, "   ✓ State reset")
 
         // Reset initialization tracking

@@ -47,7 +47,9 @@ sealed class SignalingMessage {
         val tone: String,
         val previewText: String,
         val durationMinutes: Int,
-        val countdownSeconds: Int
+        val countdownSeconds: Int,
+        /** [CallMode.VOICE] or [CallMode.TEXT] — what the listener is agreeing to. */
+        val mode: CallMode
     ) : SignalingMessage()
     data class MatchMade(
         val callId: String,
@@ -55,6 +57,8 @@ sealed class SignalingMessage {
         val topic: String?,
         val intent: String?,
         val durationMinutes: Int,
+        /** Decides whether this phone opens a microphone or a keyboard. */
+        val mode: CallMode,
         val turnServers: List<TurnServer>
     ) : SignalingMessage()
     data class WebRtcOffer(val callId: String, val sdp: String) : SignalingMessage()
@@ -70,6 +74,33 @@ data class TurnServer(
     val username: String?,
     val credential: String?
 )
+
+/**
+ * How the two people in a call reach each other.
+ *
+ * [TEXT] is Quiet Mode: no microphone is opened at either end and the words travel
+ * over a data channel directly between the phones. The wire values must match
+ * models.CallMode in the signalling server exactly — they are compared as strings
+ * on both sides of the socket.
+ */
+enum class CallMode(val wire: String) {
+    VOICE("voice"),
+    TEXT("text");
+
+    companion object {
+        /**
+         * Reads a mode off the wire, defaulting to [VOICE].
+         *
+         * Defaulting the UNRECOGNISED to voice is right: a server that predates
+         * Quiet Mode sends no mode, and those are voice calls. The server applies
+         * the matching rule in the other direction — see NormalizeCallMode — and
+         * keeps a text share away from a client that cannot hold one, so a genuine
+         * text call is never quietly downgraded into an open microphone.
+         */
+        fun fromWire(raw: String?): CallMode =
+            entries.firstOrNull { it.wire == raw } ?: VOICE
+    }
+}
 
 /**
  * WebSocket Signaling Client
@@ -271,19 +302,26 @@ class SignalingClient {
         send("availability", mapOf(
             "available" to available,
             "topics" to topics,
-            "maxDuration" to maxDuration
+            "maxDuration" to maxDuration,
+            // What this build can actually hold. The server keeps text shares away
+            // from clients that do not say "text" here, which is how every copy of
+            // the app released before Quiet Mode stays out of text matches — they
+            // would otherwise accept, open a microphone, and sit in silence
+            // opposite someone typing.
+            "modes" to CallMode.entries.map { it.wire }
         ))
     }
 
     /**
      * Submit a share request (sharer looking for listener)
      */
-    fun submitShareRequest(topic: String, tone: String, intent: String, duration: Int) {
+    fun submitShareRequest(topic: String, tone: String, intent: String, duration: Int, mode: CallMode) {
         send("shareRequest", mapOf(
             "topic" to topic,
             "tone" to tone,
             "intent" to intent,
-            "duration" to duration
+            "duration" to duration,
+            "mode" to mode.wire
         ))
     }
 
@@ -461,7 +499,12 @@ class SignalingClient {
                         tone = payload.getString("tone"),
                         previewText = payload.getString("previewText"),
                         durationMinutes = payload.getInt("durationMinutes"),
-                        countdownSeconds = payload.getInt("countdownSeconds")
+                        countdownSeconds = payload.getInt("countdownSeconds"),
+                        // optString, not getString: a server that predates Quiet
+                        // Mode sends no mode, and getString would throw and drop
+                        // the whole preview — the listener would simply never see
+                        // that someone wanted to talk.
+                        mode = CallMode.fromWire(payload.optString("mode"))
                     )
                     "matchMade" -> {
                         val turnServersJson = payload.optJSONArray("turnServers")
@@ -484,6 +527,7 @@ class SignalingClient {
                             topic = payload.optString("topic"),
                             intent = payload.optString("intent"),
                             durationMinutes = payload.optInt("durationMinutes", 10),
+                            mode = CallMode.fromWire(payload.optString("mode")),
                             turnServers = turnServers
                         )
                     }

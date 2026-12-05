@@ -30,6 +30,13 @@ jobs:
       - name: Assert one TURN secret, and none committed
         run: python3 .github/scripts/assert_shared_turn_secret.py
 
+      # Third of the same shape. Quiet Mode is one string compared across a socket
+      # by two languages; spelled differently, the server reads it as unrecognised
+      # and makes it a voice call, opening a microphone for someone who asked for
+      # silence. Neither the Go nor the Kotlin suite can see across that boundary.
+      - name: Assert the server and the app agree on the call modes
+        run: python3 .github/scripts/assert_shared_call_modes.py
+
   ws-signaling:
     name: ws-signaling (Go)
     runs-on: ubuntu-latest
