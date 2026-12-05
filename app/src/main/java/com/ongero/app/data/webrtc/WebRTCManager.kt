@@ -9,6 +9,8 @@ import android.util.Log
 import com.ongero.app.data.audio.AnonymizationLevel
 import com.ongero.app.data.audio.AudioDeviceModuleFactory
 import com.ongero.app.data.audio.ProductionVoiceAnonymizer
+import com.ongero.app.data.chat.ChatCodec
+import com.ongero.app.data.chat.ChatWire
 import com.ongero.app.data.network.TurnServer
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -23,6 +25,8 @@ import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import org.webrtc.*
+import java.nio.ByteBuffer
+import java.nio.charset.StandardCharsets
 
 /**
  * WebRTC connection states
@@ -74,6 +78,39 @@ class WebRTCManager(
     private val _localSdp = MutableSharedFlow<SessionDescription>(replay = 0)
     val localSdp: SharedFlow<SessionDescription> = _localSdp.asSharedFlow()
 
+    // ── Quiet Mode ─────────────────────────────────────────────────────────────
+
+    /**
+     * Text calls carry no audio at all: no microphone is opened, no audio track is
+     * created, no audio mode is taken over. Set once per connection and read in
+     * several places, so it is a field rather than a parameter threaded through.
+     */
+    private var isTextOnly = false
+
+    private var dataChannel: DataChannel? = null
+
+    /**
+     * Frames arriving from the other phone.
+     *
+     * extraBufferCapacity rather than replay: a chat message must never be dropped
+     * because the collector was briefly busy (tryEmit on a full buffer returns false
+     * and the words are simply gone), but replaying them on every new collector would
+     * duplicate the transcript when the screen is recreated on rotation.
+     */
+    private val _incomingChat = MutableSharedFlow<ChatWire>(replay = 0, extraBufferCapacity = 256)
+    val incomingChat: SharedFlow<ChatWire> = _incomingChat.asSharedFlow()
+
+    /**
+     * Whether the channel can carry a message right now.
+     *
+     * The UI binds its send button to this. A send attempted on a channel that is not
+     * OPEN returns false from libwebrtc and the message is lost with no error anyone
+     * sees — the same failure shape as the mute button that reported success while
+     * doing nothing.
+     */
+    private val _chatReady = MutableStateFlow(false)
+    val chatReady: StateFlow<Boolean> = _chatReady.asStateFlow()
+
     private var isMuted = false
     private var savedAudioMode: Int = AudioManager.MODE_NORMAL
     private var savedSpeakerphoneState: Boolean = false
@@ -98,6 +135,17 @@ class WebRTCManager(
     fun isPeerConnectionReady(): Boolean = peerConnection != null
 
     companion object {
+        /**
+         * Both peers create their own end of the channel with this id, so both must
+         * use the same one. Changing it breaks text calls between an updated phone
+         * and one that has not updated — the two ends never pair up and no message
+         * ever arrives, with the channel reporting itself open on each side.
+         */
+        private const val CHAT_CHANNEL_ID = 0
+
+        /** Cosmetic with negotiated channels: the label is never signalled. */
+        private const val CHAT_CHANNEL_LABEL = "chat"
+
         private var isInitialized = false
         private val initLock = Any()
 
@@ -258,12 +306,20 @@ class WebRTCManager(
 
     // ═══════════════════════════════════════════════════════════════════════════
 
+    /**
+     * @param textOnly Quiet Mode. No microphone is opened and no audio track is
+     *   negotiated; the two phones exchange text over a data channel instead. The
+     *   default keeps every existing caller on the voice path unchanged.
+     */
     fun createPeerConnection(
         turnServers: List<TurnServer>,
-        isInitiator: Boolean
+        isInitiator: Boolean,
+        textOnly: Boolean = false
     ) {
+        isTextOnly = textOnly
         Log.d(TAG, "═══════════════════════════════════════════════════")
         Log.d(TAG, "🔌 createPeerConnection CALLED")
+        Log.d(TAG, "   mode: ${if (textOnly) "TEXT (Quiet Mode — no microphone)" else "VOICE"}")
         Log.d(TAG, "   isInitiator: $isInitiator")
         Log.d(TAG, "   Role: ${if (isInitiator) "SHARER (will create offer)" else "LISTENER (will wait for offer)"}")
         Log.d(TAG, "   TURN servers: ${turnServers.size}")
@@ -282,8 +338,18 @@ class WebRTCManager(
         hasAnswerBeenCreated = false
         hasRemoteDescriptionBeenSet = false
 
-        // Configure audio for voice call
-        configureAudioForCall()
+        // Configure audio for voice call.
+        //
+        // Skipped entirely in Quiet Mode. This function takes over the device's audio
+        // mode, forces MODE_IN_COMMUNICATION, grabs audio focus and sets the call
+        // volume — all of which would interrupt whatever the person is listening to,
+        // on a call that plays nothing. Someone choosing Quiet Mode is often in a
+        // place where the phone making itself heard is the problem.
+        if (!textOnly) {
+            configureAudioForCall()
+        } else {
+            Log.d(TAG, "   🤫 Quiet Mode: not touching the device's audio configuration")
+        }
 
         val iceServers = buildIceServers(turnServers)
         Log.d(TAG, "   ICE servers built: ${iceServers.size}")
@@ -313,8 +379,18 @@ class WebRTCManager(
         }
         Log.d(TAG, "✅ PeerConnection created")
 
-        // Create and add local audio track
-        createLocalAudioTrack()
+        if (textOnly) {
+            // Created BEFORE the offer, and on both peers, so the m=application
+            // section is in the very first SDP. An in-band channel created by one
+            // side would fire onRenegotiationNeeded and need a second offer/answer
+            // round trip through the signalling server, and whichever peer created
+            // it first would decide the timing. negotiated=true with a fixed id
+            // removes the round trip and the race together.
+            createChatChannel()
+        } else {
+            // Create and add local audio track
+            createLocalAudioTrack()
+        }
 
         _state.value = WebRTCState.CONNECTING
         Log.d(TAG, "🔄 State set to CONNECTING")
@@ -531,6 +607,116 @@ class WebRTCManager(
         return iceServers
     }
 
+    // ═══════════════════════════════════════════════════════════════════════════
+    // QUIET MODE — TEXT OVER A DATA CHANNEL
+    // ═══════════════════════════════════════════════════════════════════════════
+
+    /**
+     * Opens the channel the two phones type over.
+     *
+     * Reliable and ordered, which are SCTP's defaults and are what chat needs:
+     * RFC 8831 names real-time text chat during a call as a reliable-channel use
+     * case. A dropped or reordered message in this conversation is not a dropped
+     * frame of video — it is a sentence someone had to work up to saying, arriving
+     * mangled or not at all, with nothing to tell either person that happened. So
+     * neither maxRetransmits nor maxPacketLifeTime is set; setting either would
+     * trade exactly the guarantee this needs.
+     *
+     * negotiated = true with a fixed id means both sides create their own end
+     * out of band. Nothing is signalled about the channel itself, onDataChannel
+     * never fires, and there is no renegotiation.
+     */
+    private fun createChatChannel() {
+        val init = DataChannel.Init().apply {
+            ordered = true
+            negotiated = true
+            id = CHAT_CHANNEL_ID
+        }
+
+        val channel = peerConnection?.createDataChannel(CHAT_CHANNEL_LABEL, init)
+        if (channel == null) {
+            Log.e(TAG, "❌ createDataChannel returned null — this call cannot carry text")
+            _state.value = WebRTCState.FAILED
+            return
+        }
+
+        channel.registerObserver(object : DataChannel.Observer {
+            override fun onBufferedAmountChange(previousAmount: Long) {
+                // Nothing to do: text is bytes, not a stream that needs pacing.
+            }
+
+            override fun onStateChange() {
+                val state = channel.state()
+                val open = state == DataChannel.State.OPEN
+                _chatReady.value = open
+                Log.d(TAG, "💬 chat channel state: $state (can send: $open)")
+            }
+
+            override fun onMessage(buffer: DataChannel.Buffer?) {
+                val data = buffer?.data ?: return
+
+                // The ByteBuffer is only valid for the duration of this callback —
+                // libwebrtc reuses it. Copy out before doing anything else.
+                val bytes = ByteArray(data.remaining())
+                data.get(bytes)
+
+                val raw = String(bytes, StandardCharsets.UTF_8)
+                val frame = ChatCodec.decode(raw)
+                if (frame == null) {
+                    // A frame this build does not understand. Dropped, not rendered:
+                    // showing it would put protocol bytes into the conversation.
+                    Log.w(TAG, "💬 ignoring an unrecognised frame (${bytes.size} bytes)")
+                    return
+                }
+
+                // Lengths, never contents. What the other person typed does not
+                // belong in logcat, which is readable by anyone with the phone.
+                if (frame is ChatWire.Said) {
+                    Log.d(TAG, "💬 received a message of ${frame.text.length} characters")
+                }
+
+                if (!_incomingChat.tryEmit(frame)) {
+                    Log.e(TAG, "❌ the incoming chat buffer is full — a message was DROPPED")
+                }
+            }
+        })
+
+        dataChannel = channel
+
+        // Read the state now as well as on change: a channel can already be OPEN by
+        // the time the observer is attached, and then onStateChange never fires for
+        // it and the send button stays disabled for the whole call.
+        _chatReady.value = channel.state() == DataChannel.State.OPEN
+        Log.d(TAG, "💬 chat channel created (id=${CHAT_CHANNEL_ID}, state=${channel.state()})")
+    }
+
+    /**
+     * Sends a frame, reporting whether it actually went.
+     *
+     * Returns false rather than throwing, and the caller must act on it. A send on a
+     * channel that is not OPEN returns false from libwebrtc and the message is simply
+     * gone — the UI showing it in the transcript anyway is the same class of lie as a
+     * mute button that reports success while the microphone stays live.
+     */
+    fun sendChat(frame: ChatWire): Boolean {
+        val channel = dataChannel
+        if (channel == null) {
+            Log.e(TAG, "❌ sendChat with no data channel — this is not a text call")
+            return false
+        }
+        if (channel.state() != DataChannel.State.OPEN) {
+            Log.w(TAG, "⚠️ sendChat while the channel is ${channel.state()} — not sent")
+            return false
+        }
+
+        val bytes = ChatCodec.encode(frame).toByteArray(StandardCharsets.UTF_8)
+        val sent = channel.send(DataChannel.Buffer(ByteBuffer.wrap(bytes), false))
+        if (!sent) {
+            Log.e(TAG, "❌ the data channel refused a ${bytes.size}-byte frame")
+        }
+        return sent
+    }
+
     private fun createLocalAudioTrack() {
         Log.d(TAG, "═══════════════════════════════════════════════════")
         Log.d(TAG, "🎤 createLocalAudioTrack CALLED")
@@ -722,7 +908,16 @@ class WebRTCManager(
         }
 
         override fun onDataChannel(channel: DataChannel?) {
-            Log.d(TAG, "Data channel: ${channel?.label()}")
+            // Quiet Mode's channel is negotiated out of band, so this never fires for
+            // it. Anything arriving here is a channel the far end opened in band and
+            // this build has no handler for — worth saying so rather than logging a
+            // label and moving on, because the obvious misreading is that the text
+            // channel arrives this way.
+            Log.w(
+                TAG,
+                "⚠️ an in-band data channel '${channel?.label()}' was opened by the peer;" +
+                    " Quiet Mode does not use one and nothing will read it",
+            )
         }
 
         override fun onRenegotiationNeeded() {
@@ -830,6 +1025,19 @@ class WebRTCManager(
         }
     }
 
+    /**
+     * The offer/answer constraints, which differ by mode in exactly one respect.
+     *
+     * One function rather than two literals, because the offer and the answer have
+     * to agree. They were separate copies of the same four lines, and a mode added
+     * to one and not the other produces a call where one side negotiates audio and
+     * the other does not — which presents as a connected call with nothing on it.
+     */
+    private fun sdpConstraints() = MediaConstraints().apply {
+        mandatory.add(MediaConstraints.KeyValuePair("OfferToReceiveAudio", (!isTextOnly).toString()))
+        mandatory.add(MediaConstraints.KeyValuePair("OfferToReceiveVideo", "false"))
+    }
+
     private fun createOffer() {
         // Guard: Prevent duplicate offers
         if (hasOfferBeenCreated) {
@@ -838,10 +1046,11 @@ class WebRTCManager(
         }
         hasOfferBeenCreated = true
 
-        val constraints = MediaConstraints().apply {
-            mandatory.add(MediaConstraints.KeyValuePair("OfferToReceiveAudio", "true"))
-            mandatory.add(MediaConstraints.KeyValuePair("OfferToReceiveVideo", "false"))
-        }
+        // A text call must not ask to receive audio. OfferToReceiveAudio=true puts a
+        // recvonly m=audio section in the offer, which makes the far end open a
+        // sending audio track for a call with no audio in it — a live microphone in
+        // the room of someone who asked for silence.
+        val constraints = sdpConstraints()
 
         peerConnection?.createOffer(object : SdpObserver {
             override fun onCreateSuccess(sdp: SessionDescription?) {
@@ -955,10 +1164,7 @@ class WebRTCManager(
         }
         hasAnswerBeenCreated = true
 
-        val constraints = MediaConstraints().apply {
-            mandatory.add(MediaConstraints.KeyValuePair("OfferToReceiveAudio", "true"))
-            mandatory.add(MediaConstraints.KeyValuePair("OfferToReceiveVideo", "false"))
-        }
+        val constraints = sdpConstraints()
 
         peerConnection?.createAnswer(object : SdpObserver {
             override fun onCreateSuccess(sdp: SessionDescription?) {
@@ -1079,8 +1285,25 @@ class WebRTCManager(
         // Cancel any pending timeout
         cancelConnectionTimeout()
 
-        // Restore audio configuration
-        restoreAudioConfig()
+        // The chat channel goes first, so nothing tries to send into a connection
+        // that is on its way down. unregisterObserver before dispose: libwebrtc can
+        // deliver a final callback into an observer whose Kotlin object is already
+        // unreachable otherwise.
+        dataChannel?.let { channel ->
+            channel.unregisterObserver()
+            channel.close()
+            channel.dispose()
+            Log.d(TAG, "   ✓ chat channel closed")
+        }
+        dataChannel = null
+        _chatReady.value = false
+
+        // Restore audio configuration. Only meaningful if we took it over, which a
+        // text call never does — calling it anyway would set the device's audio mode
+        // and speakerphone to values saved before this call existed.
+        if (!isTextOnly) {
+            restoreAudioConfig()
+        }
 
         localAudioTrack?.setEnabled(false)
         localAudioTrack?.dispose()
@@ -1144,6 +1367,17 @@ class WebRTCManager(
     fun verifyAudioSetup(): Boolean {
         Log.d(TAG, "═══════════════════════════════════════════════════")
         Log.d(TAG, "🔍 VERIFYING AUDIO SETUP")
+
+        // A text call has no audio by design, so every check below would fail and
+        // report a broken call that is working exactly as intended. Worse, the audio
+        // mode check does not merely report — it calls forceAudioModeForCall() and
+        // seizes the device's audio mode, on a call that plays nothing.
+        if (isTextOnly) {
+            Log.d(TAG, "   🤫 Quiet Mode: no audio to verify, by design")
+            Log.d(TAG, "   Chat channel: ${dataChannel?.state() ?: "MISSING"}")
+            Log.d(TAG, "═══════════════════════════════════════════════════")
+            return dataChannel?.state() == DataChannel.State.OPEN
+        }
 
         var isValid = true
 
