@@ -966,6 +966,42 @@ object CallManager {
     }
 
     /**
+     * Whether a line is one this phone may send again: ours, and not already there.
+     *
+     * Pulled out of [retryChatMessage] as a pure function because the rest of that
+     * method cannot be tested off-device — with no WebRTCManager it returns false
+     * whatever it is given, so a test of it passes with the conditions deleted. This
+     * is the part that has a decision in it, and it is the part a test can falsify.
+     */
+    internal fun canRetry(message: ChatMessage): Boolean =
+        message.fromMe && !message.delivered
+
+    /**
+     * Sends an undelivered line again, in place.
+     *
+     * The transcript labels a refused line "Not sent — tap and try again", and a
+     * label that promises a tap has to have one behind it. The line keeps its id and
+     * its position rather than being appended: it was written at that point in the
+     * conversation, and moving it to the bottom would reorder what was said.
+     *
+     * A no-op unless [canRetry].
+     */
+    fun retryChatMessage(message: ChatMessage): Boolean {
+        if (!canRetry(message)) return false
+
+        val sent = _webRTCManager?.sendChat(ChatWire.Said(message.text)) ?: false
+        if (!sent) {
+            Log.w(TAG, "↻ retry of chat message ${message.id} refused again")
+            return false
+        }
+
+        _chatMessages.value = _chatMessages.value.map {
+            if (it.id == message.id) it.copy(delivered = true) else it
+        }
+        return true
+    }
+
+    /**
      * Tells the other side whether this person is composing.
      *
      * Only on a change: the composer calls this on every keystroke, and a frame per

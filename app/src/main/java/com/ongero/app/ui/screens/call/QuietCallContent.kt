@@ -1,6 +1,7 @@
 package com.ongero.app.ui.screens.call
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -66,11 +67,18 @@ fun QuietCallContent(
     isWrappingUp: Boolean,
     onEndCall: () -> Unit,
     onEmergencyExit: () -> Unit,
+    // The conversation itself arrives as parameters, defaulted to the live
+    // CallManager so the call site stays one argument list. Reading the singleton
+    // inside the body instead would make this screen unrenderable anywhere but a
+    // real call: no preview, no screenshot, and no way to see an empty transcript
+    // beside a full one without two phones.
+    messages: List<ChatMessage> = CallManager.chatMessages.collectAsState().value,
+    remoteTyping: Boolean = CallManager.remoteTyping.collectAsState().value,
+    chatReady: Boolean = CallManager.chatReady.collectAsState().value,
+    onSend: (String) -> Unit = { CallManager.sendChatMessage(it) },
+    onTypingChange: (Boolean) -> Unit = { CallManager.setTyping(it) },
+    onRetry: (ChatMessage) -> Unit = { CallManager.retryChatMessage(it) },
 ) {
-    val messages by CallManager.chatMessages.collectAsState()
-    val remoteTyping by CallManager.remoteTyping.collectAsState()
-    val chatReady by CallManager.chatReady.collectAsState()
-
     var draft by remember { mutableStateOf("") }
     val listState = rememberLazyListState()
 
@@ -147,7 +155,9 @@ fun QuietCallContent(
                 modifier = Modifier.fillMaxSize(),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                items(messages, key = { it.id }) { message -> MessageBubble(message) }
+                items(messages, key = { it.id }) { message ->
+                    MessageBubble(message, onRetry = { onRetry(message) })
+                }
             }
         }
 
@@ -172,7 +182,7 @@ fun QuietCallContent(
                     draft = updated.take(ChatCodec.MAX_MESSAGE_CHARS)
                     // Only a change is actually sent — CallManager filters — so this
                     // is not a frame per keystroke.
-                    CallManager.setTyping(draft.isNotBlank())
+                    onTypingChange(draft.isNotBlank())
                 },
                 modifier = Modifier.weight(1f).heightIn(max = 160.dp),
                 placeholder = { Text("Type what you want to say") },
@@ -189,7 +199,7 @@ fun QuietCallContent(
             val canSend = chatReady && draft.isNotBlank()
             IconButton(
                 onClick = {
-                    CallManager.sendChatMessage(draft)
+                    onSend(draft)
                     draft = ""
                 },
                 enabled = canSend,
@@ -254,8 +264,9 @@ fun QuietCallContent(
 }
 
 @Composable
-private fun MessageBubble(message: ChatMessage) {
+private fun MessageBubble(message: ChatMessage, onRetry: () -> Unit) {
     val mine = message.fromMe
+    val canRetry = mine && !message.delivered
 
     Row(
         modifier = Modifier.fillMaxWidth(),
@@ -277,6 +288,18 @@ private fun MessageBubble(message: ChatMessage) {
                         if (mine) MaterialTheme.colorScheme.primaryContainer
                         else MaterialTheme.colorScheme.surfaceVariant,
                     )
+                    // The whole bubble is the retry target, not the small red line
+                    // under it. Only when there is something to retry, so an
+                    // ordinary message is not a silent button.
+                    .then(
+                        if (canRetry) {
+                            Modifier
+                                .clickable(onClick = onRetry)
+                                .semantics { contentDescription = "Send this message again" }
+                        } else {
+                            Modifier
+                        },
+                    )
                     .padding(horizontal = 14.dp, vertical = 10.dp),
             ) {
                 Text(
@@ -289,7 +312,7 @@ private fun MessageBubble(message: ChatMessage) {
 
             // A message the channel refused says so. Showing it as sent would let
             // someone believe they had said the hardest thing they had to say.
-            if (mine && !message.delivered) {
+            if (canRetry) {
                 Text(
                     text = "Not sent — tap and try again",
                     style = MaterialTheme.typography.labelSmall,

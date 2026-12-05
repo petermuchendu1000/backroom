@@ -97,7 +97,11 @@ fun SelectModeScreen(
             },
         )
 
-        Column(modifier = Modifier.padding(horizontal = 24.dp)) {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(horizontal = 24.dp),
+        ) {
             Spacer(modifier = Modifier.height(8.dp))
 
             Text(
@@ -125,7 +129,9 @@ fun SelectModeScreen(
                 Spacer(modifier = Modifier.height(12.dp))
             }
 
-            Spacer(modifier = Modifier.height(12.dp))
+            // Anchors Continue to the bottom, where ReviewScreen and the rest of
+            // this flow put it, rather than leaving it floating mid-screen.
+            Spacer(modifier = Modifier.weight(1f))
 
             Button(
                 onClick = { onContinue(selected) },
@@ -134,6 +140,8 @@ fun SelectModeScreen(
             ) {
                 Text("Continue", style = MaterialTheme.typography.titleMedium)
             }
+
+            Spacer(modifier = Modifier.height(32.dp))
         }
     }
 }

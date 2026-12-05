@@ -175,12 +175,12 @@ jobs:
       # count at the default log level, so "BUILD SUCCESSFUL" above does not prove
       # the suite ran. This asserts on the JUnit report Gradle writes and surfaces
       # the counts in the log. The floor is the current suite size, measured by this
-      # same script: 63 across 12 suites on this commit, of which 11 are the
-      # ChatCodec tests Quiet Mode added. Raise it in the same commit that adds
+      # same script: 68 across 13 suites on this commit, of which 11 are ChatCodec
+      # and 5 are the chat retry guard. Raise it in the same commit that adds
       # tests — it had drifted 11 behind, which is 11 tests that could have been
       # deleted without CI noticing.
       - name: Assert the unit tests actually ran
-        run: python3 .github/scripts/assert_junit_results.py app/build/test-results/testDebugUnitTest 63
+        run: python3 .github/scripts/assert_junit_results.py app/build/test-results/testDebugUnitTest 68
 
       - name: Upload test report on failure
         if: failure()
