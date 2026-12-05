@@ -61,6 +61,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
 import com.ongero.app.data.network.CallManager
+import com.ongero.app.data.network.CallMode
 import com.ongero.app.data.network.ConnectionState
 import com.ongero.app.data.network.SignalingMessage
 import com.ongero.app.service.ListenerService
@@ -571,16 +572,40 @@ fun IncomingPreviewDialog(
     onAccept: () -> Unit,
     onDecline: () -> Unit
 ) {
+    val isText = preview.mode == CallMode.TEXT
+
     AlertDialog(
         onDismissRequest = { /* Cannot dismiss */ },
         title = {
             Text(
-                text = "Someone needs to talk",
+                // A listener who accepts expecting to speak, and then finds a
+                // keyboard, has been misled at the one moment that matters. Say it
+                // in the title, before the Accept button is anywhere near a thumb.
+                text = if (isText) "Someone wants to type" else "Someone needs to talk",
                 style = MaterialTheme.typography.headlineSmall
             )
         },
         text = {
             Column {
+                if (isText) {
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(MaterialTheme.colorScheme.secondaryContainer)
+                            .padding(horizontal = 12.dp, vertical = 6.dp)
+                    ) {
+                        Text(
+                            text = "Quiet Mode · typing, no voice",
+                            style = MaterialTheme.typography.labelLarge.copy(
+                                fontWeight = FontWeight.SemiBold
+                            ),
+                            color = MaterialTheme.colorScheme.onSecondaryContainer
+                        )
+                    }
+
+                    Spacer(modifier = Modifier.height(12.dp))
+                }
+
                 // Topic chip
                 Box(
                     modifier = Modifier

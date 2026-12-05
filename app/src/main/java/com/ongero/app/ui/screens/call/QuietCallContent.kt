@@ -1,0 +1,302 @@
+package com.ongero.app.ui.screens.call
+
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.Send
+import androidx.compose.material.icons.filled.CallEnd
+import androidx.compose.material.icons.outlined.Warning
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.IconButtonDefaults
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import com.ongero.app.data.chat.ChatCodec
+import com.ongero.app.data.network.CallManager
+import com.ongero.app.data.network.ChatMessage
+
+/**
+ * Quiet Mode: the in-call screen for a typed conversation.
+ *
+ * A separate composable rather than a branch inside the voice screen's body, for one
+ * concrete reason: the transcript is a LazyColumn, and a lazily scrolling list inside
+ * the voice screen's `verticalScroll` Column is measured with an infinite maximum
+ * height and crashes. Beyond that, almost nothing here is shared — there is no voice
+ * wave, no mute button and no anonymisation slider, because there is no microphone.
+ *
+ * The call's lifecycle — the countdown, ending, the emergency exit dialog — stays in
+ * InCallScreen and is identical for both modes.
+ */
+@Composable
+fun QuietCallContent(
+    callInfo: CallInfo,
+    callState: CallState,
+    remainingSeconds: Int,
+    isWrappingUp: Boolean,
+    onEndCall: () -> Unit,
+    onEmergencyExit: () -> Unit,
+) {
+    val messages by CallManager.chatMessages.collectAsState()
+    val remoteTyping by CallManager.remoteTyping.collectAsState()
+    val chatReady by CallManager.chatReady.collectAsState()
+
+    var draft by remember { mutableStateOf("") }
+    val listState = rememberLazyListState()
+
+    // Follow the conversation down as it grows. Keyed on the count rather than the
+    // list so that nothing re-scrolls when a message is only marked undelivered.
+    LaunchedEffect(messages.size, remoteTyping) {
+        val lastIndex = messages.lastIndex
+        if (lastIndex >= 0) listState.animateScrollToItem(lastIndex)
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(MaterialTheme.colorScheme.background)
+            // Without this the composer sits behind the keyboard, which on a text
+            // call is the whole interface.
+            .imePadding()
+            .padding(horizontal = 20.dp),
+    ) {
+        Spacer(modifier = Modifier.height(32.dp))
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Column {
+                Text(
+                    text = if (callInfo.isListener) "Caller #${callInfo.participantId}"
+                    else "Listener #${callInfo.participantId}",
+                    style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+                    color = MaterialTheme.colorScheme.onBackground,
+                )
+                Text(
+                    text = "Quiet Mode · typing only",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+
+            TimerDisplay(
+                remainingSeconds = remainingSeconds,
+                isWrappingUp = isWrappingUp,
+                isConnected = callState == CallState.CONNECTED,
+            )
+        }
+
+        Spacer(modifier = Modifier.height(16.dp))
+
+        when (callState) {
+            CallState.CONNECTING -> ConnectionStatusBanner(isReconnecting = false)
+            CallState.RECONNECTING -> ConnectionStatusBanner(isReconnecting = true)
+            else -> Unit
+        }
+
+        Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
+            if (messages.isEmpty()) {
+                // The opening silence of a text conversation is longer than a voice
+                // one and reads as nothing happening. Say what the screen is for.
+                Text(
+                    text = if (callInfo.isListener) {
+                        "They may take a moment to find the words.\nYou could say hello."
+                    } else {
+                        "Take your time. Start with one sentence."
+                    },
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.align(Alignment.Center).padding(32.dp),
+                )
+            }
+
+            LazyColumn(
+                state = listState,
+                modifier = Modifier.fillMaxSize(),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                items(messages, key = { it.id }) { message -> MessageBubble(message) }
+            }
+        }
+
+        // The substitute for hearing someone breathe. The consistent criticism of
+        // text-based support is the absence of the cues a voice call gives away for
+        // free; without this, thirty seconds spent composing a hard sentence is
+        // indistinguishable from the other person having left.
+        Text(
+            text = if (remoteTyping) "typing…" else " ",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.padding(start = 4.dp, bottom = 4.dp),
+        )
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.Bottom,
+        ) {
+            OutlinedTextField(
+                value = draft,
+                onValueChange = { updated ->
+                    draft = updated.take(ChatCodec.MAX_MESSAGE_CHARS)
+                    // Only a change is actually sent — CallManager filters — so this
+                    // is not a frame per keystroke.
+                    CallManager.setTyping(draft.isNotBlank())
+                },
+                modifier = Modifier.weight(1f).heightIn(max = 160.dp),
+                placeholder = { Text("Type what you want to say") },
+                // Deliberately NOT ImeAction.Send. Enter inserts a newline, and
+                // sending is a separate deliberate tap: people write several lines
+                // when something is hard to say, and a keyboard that fires off half
+                // a thought is the wrong instrument for this conversation.
+                enabled = chatReady,
+                maxLines = 6,
+            )
+
+            Spacer(modifier = Modifier.size(8.dp))
+
+            val canSend = chatReady && draft.isNotBlank()
+            IconButton(
+                onClick = {
+                    CallManager.sendChatMessage(draft)
+                    draft = ""
+                },
+                enabled = canSend,
+                modifier = Modifier
+                    .size(52.dp)
+                    .semantics { contentDescription = "Send message" },
+                colors = IconButtonDefaults.filledIconButtonColors(
+                    containerColor = MaterialTheme.colorScheme.primary,
+                    contentColor = MaterialTheme.colorScheme.onPrimary,
+                ),
+            ) {
+                Icon(Icons.AutoMirrored.Filled.Send, contentDescription = null)
+            }
+        }
+
+        if (!chatReady && callState == CallState.CONNECTED) {
+            // Connected but the channel is not open. Said plainly, because a
+            // disabled send button with no explanation reads as the app being broken.
+            Text(
+                text = "Still opening the connection…",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(top = 4.dp),
+            )
+        }
+
+        Spacer(modifier = Modifier.height(12.dp))
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(12.dp, Alignment.CenterHorizontally),
+        ) {
+            IconButton(
+                onClick = onEmergencyExit,
+                modifier = Modifier
+                    .size(52.dp)
+                    .semantics { contentDescription = "Leave this conversation and report it" },
+                colors = IconButtonDefaults.filledIconButtonColors(
+                    containerColor = MaterialTheme.colorScheme.surfaceVariant,
+                    contentColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                ),
+            ) {
+                Icon(Icons.Outlined.Warning, contentDescription = null)
+            }
+
+            IconButton(
+                onClick = onEndCall,
+                modifier = Modifier
+                    .size(52.dp)
+                    .semantics { contentDescription = "End this conversation" },
+                colors = IconButtonDefaults.filledIconButtonColors(
+                    containerColor = MaterialTheme.colorScheme.error,
+                    contentColor = MaterialTheme.colorScheme.onError,
+                ),
+            ) {
+                Icon(Icons.Default.CallEnd, contentDescription = null)
+            }
+        }
+
+        Spacer(modifier = Modifier.height(16.dp))
+    }
+}
+
+@Composable
+private fun MessageBubble(message: ChatMessage) {
+    val mine = message.fromMe
+
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = if (mine) Arrangement.End else Arrangement.Start,
+    ) {
+        Column(horizontalAlignment = if (mine) Alignment.End else Alignment.Start) {
+            Box(
+                modifier = Modifier
+                    .widthIn(max = 280.dp)
+                    .clip(
+                        RoundedCornerShape(
+                            topStart = 16.dp,
+                            topEnd = 16.dp,
+                            bottomStart = if (mine) 16.dp else 4.dp,
+                            bottomEnd = if (mine) 4.dp else 16.dp,
+                        ),
+                    )
+                    .background(
+                        if (mine) MaterialTheme.colorScheme.primaryContainer
+                        else MaterialTheme.colorScheme.surfaceVariant,
+                    )
+                    .padding(horizontal = 14.dp, vertical = 10.dp),
+            ) {
+                Text(
+                    text = message.text,
+                    style = MaterialTheme.typography.bodyLarge,
+                    color = if (mine) MaterialTheme.colorScheme.onPrimaryContainer
+                    else MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+
+            // A message the channel refused says so. Showing it as sent would let
+            // someone believe they had said the hardest thing they had to say.
+            if (mine && !message.delivered) {
+                Text(
+                    text = "Not sent — tap and try again",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.error,
+                    modifier = Modifier.padding(top = 2.dp, end = 4.dp),
+                )
+            }
+        }
+    }
+}

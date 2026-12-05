@@ -62,6 +62,7 @@ import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.ongero.app.data.network.CallManager
+import com.ongero.app.data.network.CallMode
 import com.ongero.app.data.webrtc.WebRTCState
 import com.ongero.app.ui.screens.sharer.Topic
 import com.ongero.app.ui.theme.OngeroTheme
@@ -138,6 +139,12 @@ fun InCallScreen(
     // Observe call ID to detect when remote peer ends the call
     val currentCallId by CallManager.currentCallId.collectAsState()
     val currentRole by CallManager.currentRole.collectAsState()
+
+    // Read from CallManager rather than CallInfo: this is the server's word, set
+    // from matchMade, and both phones were sent the same value. Threading it through
+    // CallInfo would add a second source that could disagree with it.
+    val callMode by CallManager.currentCallMode.collectAsState()
+    val isTextCall = callMode == CallMode.TEXT
 
     // Log initial state
     Log.d("InCallScreen", "═══════════════════════════════════════════════════")
@@ -223,95 +230,114 @@ fun InCallScreen(
             .fillMaxSize()
             .background(MaterialTheme.colorScheme.background)
     ) {
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .verticalScroll(rememberScrollState())
-                .padding(24.dp),
-            horizontalAlignment = Alignment.CenterHorizontally
-        ) {
-            Spacer(modifier = Modifier.height(40.dp))
-
-            // Connection status indicator
-            AnimatedVisibility(
-                visible = callState == CallState.CONNECTING || callState == CallState.RECONNECTING,
-                enter = fadeIn(),
-                exit = fadeOut()
-            ) {
-                ConnectionStatusBanner(
-                    isReconnecting = callState == CallState.RECONNECTING
-                )
-            }
-
-            // Participant ID
-            Text(
-                text = if (callInfo.isListener) "Caller #${callInfo.participantId}"
-                       else "Listener #${callInfo.participantId}",
-                style = MaterialTheme.typography.headlineSmall.copy(
-                    fontWeight = FontWeight.Bold
-                ),
-                color = MaterialTheme.colorScheme.onBackground
-            )
-
-            Spacer(modifier = Modifier.height(32.dp))
-
-            // Voice Wave Animation
-            VoiceWaveAnimation(
-                isMuted = isMuted,
-                isConnected = isConnected
-            )
-
-            Spacer(modifier = Modifier.height(32.dp))
-
-            // Timer
-            TimerDisplay(
+        if (isTextCall) {
+            // Quiet Mode has no voice wave, no mute and no anonymisation slider,
+            // because it has no microphone. Its own composable rather than a branch
+            // inside the Column below: the transcript is a LazyColumn, and a lazy
+            // list inside a verticalScroll is measured with an infinite maximum
+            // height and crashes. The call's lifecycle above is shared.
+            QuietCallContent(
+                callInfo = callInfo,
+                callState = callState,
                 remainingSeconds = remainingSeconds,
                 isWrappingUp = isWrappingUp,
-                isConnected = isConnected
-            )
-
-            Spacer(modifier = Modifier.height(32.dp))
-
-            // Topic Info Card
-            TopicInfoCard(
-                topic = callInfo.topic,
-                intent = callInfo.intent
-            )
-
-            // Show if remote party is muted
-            if (isRemoteMuted) {
-                Spacer(modifier = Modifier.height(8.dp))
-                Text(
-                    text = "Other party is muted",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-            }
-
-            Spacer(modifier = Modifier.weight(1f))
-
-            // Call Controls
-            val currentlyMuted = isMuted
-            CallControls(
-                isMuted = currentlyMuted,
-                onToggleMute = { CallManager.setMuted(!currentlyMuted) },
                 onEndCall = {
                     CallManager.endCall()
                     onEndCall(elapsedSeconds)
                 },
-                onEmergencyExit = { showExitDialog = true }
+                onEmergencyExit = { showExitDialog = true },
             )
+        } else {
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .verticalScroll(rememberScrollState())
+                    .padding(24.dp),
+                horizontalAlignment = Alignment.CenterHorizontally
+            ) {
+                Spacer(modifier = Modifier.height(40.dp))
 
-            Spacer(modifier = Modifier.height(32.dp))
+                // Connection status indicator
+                AnimatedVisibility(
+                    visible = callState == CallState.CONNECTING || callState == CallState.RECONNECTING,
+                    enter = fadeIn(),
+                    exit = fadeOut()
+                ) {
+                    ConnectionStatusBanner(
+                        isReconnecting = callState == CallState.RECONNECTING
+                    )
+                }
 
-            // Anonymous reminder with voice control
-            AnonymousReminderWithControl(
-                anonymizationLevel = anonymizationLevel,
-                isEnabled = isAnonymizationEnabled,
-                onLevelChange = { CallManager.setAnonymizationLevel(it) }
-            )
+                // Participant ID
+                Text(
+                    text = if (callInfo.isListener) "Caller #${callInfo.participantId}"
+                           else "Listener #${callInfo.participantId}",
+                    style = MaterialTheme.typography.headlineSmall.copy(
+                        fontWeight = FontWeight.Bold
+                    ),
+                    color = MaterialTheme.colorScheme.onBackground
+                )
 
-            Spacer(modifier = Modifier.height(24.dp))
+                Spacer(modifier = Modifier.height(32.dp))
+
+                // Voice Wave Animation
+                VoiceWaveAnimation(
+                    isMuted = isMuted,
+                    isConnected = isConnected
+                )
+
+                Spacer(modifier = Modifier.height(32.dp))
+
+                // Timer
+                TimerDisplay(
+                    remainingSeconds = remainingSeconds,
+                    isWrappingUp = isWrappingUp,
+                    isConnected = isConnected
+                )
+
+                Spacer(modifier = Modifier.height(32.dp))
+
+                // Topic Info Card
+                TopicInfoCard(
+                    topic = callInfo.topic,
+                    intent = callInfo.intent
+                )
+
+                // Show if remote party is muted
+                if (isRemoteMuted) {
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Text(
+                        text = "Other party is muted",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+
+                Spacer(modifier = Modifier.weight(1f))
+
+                // Call Controls
+                val currentlyMuted = isMuted
+                CallControls(
+                    isMuted = currentlyMuted,
+                    onToggleMute = { CallManager.setMuted(!currentlyMuted) },
+                    onEndCall = {
+                        CallManager.endCall()
+                        onEndCall(elapsedSeconds)
+                    },
+                    onEmergencyExit = { showExitDialog = true }
+                )
+
+                Spacer(modifier = Modifier.height(32.dp))
+
+                // Anonymous reminder with voice control
+                AnonymousReminderWithControl(
+                    anonymizationLevel = anonymizationLevel,
+                    isEnabled = isAnonymizationEnabled,
+                    onLevelChange = { CallManager.setAnonymizationLevel(it) }
+                )
+
+                Spacer(modifier = Modifier.height(24.dp))
+            }
         }
 
         // Emergency Exit Dialog
@@ -329,7 +355,9 @@ fun InCallScreen(
 }
 
 @Composable
-private fun ConnectionStatusBanner(isReconnecting: Boolean) {
+// internal rather than private: QuietCallContent shows the same banner and the same
+// countdown, and a second copy of either would be a second place to fix.
+internal fun ConnectionStatusBanner(isReconnecting: Boolean) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -421,7 +449,7 @@ private fun VoiceWaveAnimation(
 }
 
 @Composable
-private fun TimerDisplay(
+internal fun TimerDisplay(
     remainingSeconds: Int,
     isWrappingUp: Boolean,
     isConnected: Boolean

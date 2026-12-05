@@ -17,8 +17,9 @@ import com.ongero.app.data.network.CallManager
  * 2. Select Tone
  * 3. Write Intent
  * 4. Select Duration
- * 5. Review
- * 6. Waiting for match
+ * 5. Select Mode (talking or typing)
+ * 6. Review
+ * 7. Waiting for match
  */
 @Composable
 fun SharerFlowScreen(
@@ -32,6 +33,7 @@ fun SharerFlowScreen(
     var selectedTone by remember { mutableStateOf<Tone?>(null) }
     var intentText by remember { mutableStateOf("") }
     var selectedDuration by remember { mutableStateOf<Duration?>(null) }
+    var selectedStyle by remember { mutableStateOf(CallStyle.SPEAKING) }
 
     // NOTE: Match handling is done in WaitingScreen when currentStep == WAITING
     // We don't observe matchInfo here to avoid duplicate navigation
@@ -75,6 +77,16 @@ fun SharerFlowScreen(
                 onBackClick = { currentStep = SharerStep.INTENT },
                 onContinue = { duration ->
                     selectedDuration = duration
+                    currentStep = SharerStep.MODE
+                }
+            )
+        }
+
+        SharerStep.MODE -> {
+            SelectModeScreen(
+                onBackClick = { currentStep = SharerStep.DURATION },
+                onContinue = { style ->
+                    selectedStyle = style
                     currentStep = SharerStep.REVIEW
                 }
             )
@@ -86,9 +98,10 @@ fun SharerFlowScreen(
                     topic = selectedTopic ?: Topic.JUST_TALKING,
                     tone = selectedTone ?: Tone.LIGHT,
                     intent = intentText,
-                    duration = selectedDuration ?: Duration.ENOUGH
+                    duration = selectedDuration ?: Duration.ENOUGH,
+                    style = selectedStyle
                 ),
-                onBackClick = { currentStep = SharerStep.DURATION },
+                onBackClick = { currentStep = SharerStep.MODE },
                 onEditClick = { currentStep = SharerStep.TOPIC },
                 onFindListener = {
                     // Submit share request to server
@@ -96,7 +109,8 @@ fun SharerFlowScreen(
                         topic = selectedTopic?.title ?: "Just Talking",
                         tone = selectedTone?.title ?: "Light",
                         intent = intentText,
-                        duration = selectedDuration?.minutes ?: 10
+                        duration = selectedDuration?.minutes ?: 10,
+                        mode = selectedStyle.mode
                     )
                     currentStep = SharerStep.WAITING
                 }
@@ -131,6 +145,7 @@ private enum class SharerStep {
     TONE,
     INTENT,
     DURATION,
+    MODE,
     REVIEW,
     WAITING
 }

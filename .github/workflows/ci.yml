@@ -67,9 +67,12 @@ jobs:
       # would not prove the suite ran on THIS commit.
       #
       # `go test` also exits 0 for a package with no test files, so a deleted or
-      # undiscovered suite reads as a pass. The floor is the guard: internal/handlers
-      # has 2 top-level tests and 8 subtests. Raise it in the same commit that adds
-      # tests.
+      # undiscovered suite reads as a pass. The floor is the guard, and it is only a
+      # guard while it is current: it sat at 10 while the suite grew to 70, which
+      # would have let 60 tests disappear without turning CI red. Raise it in the
+      # same commit that adds tests.
+      #
+      # 70 = the count on this commit, measured by this same awk line.
       #
       # pipefail is required: without it `tee` returns 0 and a genuine test failure
       # is swallowed.
@@ -81,7 +84,7 @@ jobs:
           executed=$(awk '/--- (PASS|FAIL):/ {n++} END {print n+0}' "$log")
           skipped=$(awk '/--- SKIP:/ {n++} END {print n+0}' "$log")
           echo "Go: $executed test(s)/subtest(s) executed, $skipped skipped"
-          test "$executed" -ge 10
+          test "$executed" -ge 70
           test "$skipped" -eq 0
 
   rest-api:
@@ -171,11 +174,13 @@ jobs:
       # Gradle's Test task exits 0 when it discovers nothing, and prints no test
       # count at the default log level, so "BUILD SUCCESSFUL" above does not prove
       # the suite ran. This asserts on the JUnit report Gradle writes and surfaces
-      # the counts in the log. The floor is the current suite size: 1 in
-      # ExampleUnitTest + 10 in VoiceAnonymizationTest + 3 in RedesignWireMappingTest.
-      # Raise it in the same commit that adds tests.
+      # the counts in the log. The floor is the current suite size, measured by this
+      # same script: 63 across 12 suites on this commit, of which 11 are the
+      # ChatCodec tests Quiet Mode added. Raise it in the same commit that adds
+      # tests — it had drifted 11 behind, which is 11 tests that could have been
+      # deleted without CI noticing.
       - name: Assert the unit tests actually ran
-        run: python3 .github/scripts/assert_junit_results.py app/build/test-results/testDebugUnitTest 52
+        run: python3 .github/scripts/assert_junit_results.py app/build/test-results/testDebugUnitTest 63
 
       - name: Upload test report on failure
         if: failure()

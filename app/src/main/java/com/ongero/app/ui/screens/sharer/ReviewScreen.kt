@@ -38,7 +38,10 @@ data class CallRequest(
     val topic: Topic,
     val tone: Tone,
     val intent: String,
-    val duration: Duration
+    val duration: Duration,
+    // Defaulted so that the previews below, and any caller that predates Quiet Mode,
+    // still describe a spoken call — the same default the wire protocol takes.
+    val style: CallStyle = CallStyle.SPEAKING
 )
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -136,6 +139,19 @@ fun ReviewScreen(
 
                 // Time
                 ReviewItem(label = "Time", value = "${callRequest.duration.minutes} minutes")
+
+                Spacer(modifier = Modifier.height(12.dp))
+
+                // Spoken or typed. On the review card because this is the last screen
+                // before a microphone would be opened, and someone who chose Quiet
+                // Mode because they cannot speak needs to see that it stuck.
+                ReviewItem(
+                    label = "How",
+                    value = when (callRequest.style) {
+                        CallStyle.SPEAKING -> "Talking out loud"
+                        CallStyle.TYPING -> "Typing — Quiet Mode"
+                    }
+                )
 
                 Spacer(modifier = Modifier.height(16.dp))
 
