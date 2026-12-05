@@ -125,6 +125,13 @@ func (h *Hub) Run() {
 				go func(userID string) {
 					ctx := context.Background()
 					h.redis.RemoveAvailableListener(ctx, userID)
+					// Text capability is a property of the build on the far end, and
+					// the far end is gone. Cleared only here, on a real disconnect,
+					// and never on the temporary unavailability of being in a call:
+					// a reconnecting client re-announces its modes, one leaving a
+					// call does not, and clearing it there would quietly stop
+					// matching them for text ever again.
+					h.redis.SetListenerTextCapable(ctx, userID, false)
 					log.Printf("🧹 Cleaned up listener availability for %s", userID)
 				}(client.userID)
 			}
@@ -307,6 +314,17 @@ func (h *Hub) handleShareRequest(client *Client, payload interface{}) {
 		duration = clamped
 	}
 
+	// Quiet Mode. Normalized once, here, so no later reader has to decide what an
+	// unrecognised string means — and so a share already sitting in Redis from before
+	// this field existed reads back as voice rather than as "".
+	mode := models.CallModeVoice
+	if m, ok := payloadMap["mode"].(string); ok {
+		mode = models.NormalizeCallMode(m)
+		if mode != models.CallMode(m) {
+			log.Printf("   ⚠️ unrecognised mode %q — treating as %s", m, mode)
+		}
+	}
+
 	// Remove sharer from available listeners (they can't listen while sharing)
 	h.redis.RemoveAvailableListener(ctx, client.userID)
 	log.Printf("📴 Removed sharer %s from available listeners", client.userID)
@@ -320,6 +338,7 @@ func (h *Hub) handleShareRequest(client *Client, payload interface{}) {
 		Tone:            tone,
 		PreviewText:     intent,
 		DurationMinutes: duration,
+		Mode:            mode,
 		CreatedAt:       time.Now(),
 		ExpiresAt:       time.Now().Add(5 * time.Minute), // Share expires in 5 minutes
 		RetryCount:      0,
@@ -340,7 +359,7 @@ func (h *Hub) handleShareRequest(client *Client, payload interface{}) {
 		return
 	}
 
-	log.Printf("📤 Share request %s from %s queued (topic: %s)", shareID, client.userID, topic)
+	log.Printf("📤 Share request %s from %s queued (topic: %s, mode: %s)", shareID, client.userID, topic, mode)
 
 	// Confirm share is queued
 	h.sendToClient(client.userID, models.Message{
@@ -424,7 +443,25 @@ func (h *Hub) handleAvailability(client *Client, payload interface{}) {
 		isAvailable = avail
 	}
 
+	// Which call modes this build can actually hold. Absent on every client released
+	// before Quiet Mode, which is exactly how those clients stay out of text matches.
+	supportsText := false
+	if modes, ok := payloadMap["modes"].([]interface{}); ok {
+		for _, m := range modes {
+			if s, ok := m.(string); ok && models.NormalizeCallMode(s) == models.CallModeText {
+				supportsText = true
+				break
+			}
+		}
+	}
+
 	ctx := context.Background()
+
+	if err := h.redis.SetListenerTextCapable(ctx, client.userID, supportsText); err != nil {
+		// Not fatal. Failing closed here costs this listener text matches until their
+		// next availability message; failing the whole call would cost them voice too.
+		log.Printf("⚠️ Could not record text capability for %s: %v", client.userID, err)
+	}
 
 	if isAvailable {
 		// Add to available listeners set
@@ -446,7 +483,8 @@ func (h *Hub) handleAvailability(client *Client, payload interface{}) {
 	h.sendToClient(client.userID, models.Message{
 		Type: "availabilityConfirmed",
 		Payload: map[string]interface{}{
-			"available": isAvailable,
+			"available":    isAvailable,
+			"supportsText": supportsText,
 		},
 	})
 }
@@ -517,44 +555,6 @@ func (h *Hub) handlePreviewAccept(client *Client, payload interface{}) {
 	listenerTurn := h.turnServersFor(client.userID)
 	sharerTurn := h.turnServersFor(share.SharerID)
 
-	// Send match_made to the LISTENER
-	log.Printf("   📤 Sending matchMade to LISTENER %s...", client.userID)
-	listenerPayload := models.MatchMadePayload{
-		CallID:          callID,
-		SharerID:        share.SharerID,
-		ListenerID:      client.userID,
-		Role:            "listener",
-		Topic:           share.Topic,
-		Intent:          share.PreviewText,
-		DurationMinutes: share.DurationMinutes,
-		TurnServers:     listenerTurn,
-	}
-	h.sendToClient(client.userID, models.Message{
-		Type:    models.MsgTypeMatchMade,
-		Payload: listenerPayload,
-	})
-	log.Printf("   ✓ Sent matchMade to listener")
-
-	// Send match_made to the SHARER
-	log.Printf("   📤 Sending matchMade to SHARER %s...", share.SharerID)
-	sharerPayload := models.MatchMadePayload{
-		CallID:          callID,
-		SharerID:        share.SharerID,
-		ListenerID:      client.userID,
-		Role:            "sharer",
-		Topic:           share.Topic,
-		Intent:          share.PreviewText,
-		DurationMinutes: share.DurationMinutes,
-		TurnServers:     sharerTurn,
-	}
-	h.sendToClient(share.SharerID, models.Message{
-		Type:    models.MsgTypeMatchMade,
-		Payload: sharerPayload,
-	})
-	log.Printf("   ✓ Sent matchMade to sharer")
-
-	// Store the active call in Redis for later use (forwarding WebRTC signals)
-	log.Printf("   💾 Storing active call in Redis...")
 	activeCall := models.ActiveCall{
 		ID:         callID,
 		ShareID:    shareID,
@@ -563,6 +563,22 @@ func (h *Hub) handlePreviewAccept(client *Client, payload interface{}) {
 		StartedAt:  time.Now(),
 		Status:     "active",
 	}
+
+	// Built by a pure function so the payload can be asserted on without a hub and
+	// two live sockets — see match_made.go. Both sides get the same topic, intent,
+	// duration and mode; only the role and the TURN credential differ.
+	sharerMsg, listenerMsg := buildMatchMadeMessages(&activeCall, &share, sharerTurn, listenerTurn)
+
+	log.Printf("   📤 Sending matchMade to LISTENER %s (mode: %s)...", client.userID, share.CallMode())
+	h.sendToClient(client.userID, listenerMsg)
+	log.Printf("   ✓ Sent matchMade to listener")
+
+	log.Printf("   📤 Sending matchMade to SHARER %s...", share.SharerID)
+	h.sendToClient(share.SharerID, sharerMsg)
+	log.Printf("   ✓ Sent matchMade to sharer")
+
+	// Store the active call in Redis for later use (forwarding WebRTC signals)
+	log.Printf("   💾 Storing active call in Redis...")
 	callData, _ := json.Marshal(activeCall)
 	h.redis.SetCall(ctx, callID, callData)
 

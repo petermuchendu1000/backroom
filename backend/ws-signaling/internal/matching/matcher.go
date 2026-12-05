@@ -6,7 +6,6 @@ import (
 	"log"
 	"time"
 
-	"github.com/google/uuid"
 	"github.com/ongero/ws-signaling/internal/fcm"
 	"github.com/ongero/ws-signaling/internal/hub"
 	"github.com/ongero/ws-signaling/internal/models"
@@ -99,6 +98,9 @@ func (m *Matcher) cleanupStaleListeners(ctx context.Context) {
 	for _, listenerID := range listeners {
 		if !m.hub.IsClientConnected(listenerID) {
 			m.redis.RemoveAvailableListener(ctx, listenerID)
+			// Their build's capabilities left with them; a reconnecting client
+			// re-announces. Without this the capability set only ever grows.
+			m.redis.SetListenerTextCapable(ctx, listenerID, false)
 			removedCount++
 			log.Printf("🧹 Removed stale listener %s from available set", listenerID)
 		}
@@ -202,14 +204,19 @@ func (m *Matcher) processQueue(ctx context.Context) {
 
 // findListener finds an available listener for a share
 func (m *Matcher) findListener(ctx context.Context, share *models.ShareRequest) string {
-	listeners, err := m.redis.GetAvailableListeners(ctx)
+	// For a text share this is the intersection of "available" and "whose build can
+	// hold a text call", computed by Redis. A listener running a build from before
+	// Quiet Mode would accept, open a microphone, and sit in silence opposite someone
+	// typing — so they are never offered one.
+	mode := share.CallMode()
+	listeners, err := m.redis.GetAvailableListenersForMode(ctx, mode)
 	if err != nil {
 		log.Printf("❌ Failed to get available listeners: %v", err)
 		return ""
 	}
 
 	if len(listeners) == 0 {
-		log.Printf("😢 No listeners in available set for share %s", share.ID)
+		log.Printf("😢 No listeners available in %s mode for share %s", mode, share.ID)
 		return ""
 	}
 
@@ -284,6 +291,10 @@ func (m *Matcher) sendPreviewToListener(listenerID string, share *models.ShareRe
 		PreviewText:      share.PreviewText,
 		DurationMinutes:  share.DurationMinutes,
 		CountdownSeconds: previewCountdownSeconds,
+		// So the listener knows whether they are agreeing to talk or to type. A text
+		// call accepted in the belief it is a voice call is several minutes of
+		// silence while the other person types into it.
+		Mode: share.CallMode(),
 	}
 
 	msg := models.Message{
@@ -311,7 +322,7 @@ func (m *Matcher) sendPreviewToListener(listenerID string, share *models.ShareRe
 			return
 		}
 
-		err = m.fcm.SendIncomingPreview(ctx, fcmToken, share.ID, share.Topic, share.Tone, share.PreviewText, share.DurationMinutes, previewCountdownSeconds)
+		err = m.fcm.SendIncomingPreview(ctx, fcmToken, share.ID, share.Topic, share.Tone, share.PreviewText, string(share.CallMode()), share.DurationMinutes, previewCountdownSeconds)
 		if err != nil {
 			log.Printf("❌ Failed to send FCM push to listener %s: %v", listenerID, err)
 		} else {
@@ -322,105 +333,13 @@ func (m *Matcher) sendPreviewToListener(listenerID string, share *models.ShareRe
 	}
 }
 
-// CreateMatch creates a match between sharer and listener
-func (m *Matcher) CreateMatch(ctx context.Context, share *models.ShareRequest, listenerID string) (*models.ActiveCall, error) {
-	callID := uuid.New().String()
-
-	call := &models.ActiveCall{
-		ID:         callID,
-		ShareID:    share.ID,
-		SharerID:   share.SharerID,
-		ListenerID: listenerID,
-		StartedAt:  time.Now(),
-		Status:     "pending",
-	}
-
-	// Store call in Redis
-	callJSON, err := json.Marshal(call)
-	if err != nil {
-		return nil, err
-	}
-
-	if err := m.redis.SetCall(ctx, callID, callJSON); err != nil {
-		return nil, err
-	}
-
-	// Map users to call
-	m.redis.SetUserCall(ctx, share.SharerID, callID)
-	m.redis.SetUserCall(ctx, listenerID, callID)
-
-	// Remove listener from available set
-	m.redis.RemoveAvailableListener(ctx, listenerID)
-
-	// Delete share from queue
-	m.redis.DeleteShare(ctx, share.ID)
-
-	// Notify both parties. The share carries topic, intent and duration, and is still
-	// in hand here — it is deleted from the queue above, but only from Redis.
-	m.notifyMatch(call, share)
-
-	log.Printf("✅ Match created: call=%s, sharer=%s, listener=%s", callID, share.SharerID, listenerID)
-
-	return call, nil
-}
-
-// buildMatchMadeMessages produces the two matchMade messages for a match.
+// A Matcher.CreateMatch used to live here, with notifyMatch and a copy of
+// buildMatchMadeMessages. Nothing called it — `grep -rn CreateMatch` found only its
+// own definition — and that was not harmless. It looked like the function that
+// creates calls, so a missing TURN server in its payload was diagnosed and fixed as
+// the cause of calls dropping on connect, and three tests went green over code that
+// has never run in production. Calls are created in exactly one place,
+// hub.handlePreviewAccept, and the builder and its tests now live beside it.
 //
-// Pure: no I/O, no clock, no hub. Everything it needs is an argument. Both bugs this
-// function now guards against were missing payload fields — no TURN servers, then no
-// topic, intent or duration — and neither was catchable without a live hub and two
-// connected sockets. Separated out so a test can assert on the payload directly.
-//
-// `share` is the one the match was made from, already held by the caller, so the
-// duration costs a pointer rather than a Redis round trip.
-func buildMatchMadeMessages(
-	call *models.ActiveCall,
-	share *models.ShareRequest,
-	sharerTurn, listenerTurn []models.TurnServer,
-) (sharerMsg, listenerMsg models.Message) {
-	// Mirrors the accept-preview path in hub.go, which has always sent all three.
-	// Intent is the share's preview text, as there.
-	base := models.MatchMadePayload{
-		CallID:          call.ID,
-		SharerID:        call.SharerID,
-		ListenerID:      call.ListenerID,
-		Topic:           share.Topic,
-		Intent:          share.PreviewText,
-		DurationMinutes: share.DurationMinutes,
-	}
-
-	sharerPayload := base
-	sharerPayload.Role = "sharer"
-	sharerPayload.TurnServers = sharerTurn
-
-	listenerPayload := base
-	listenerPayload.Role = "listener"
-	listenerPayload.TurnServers = listenerTurn
-
-	return models.Message{Type: models.MsgTypeMatchMade, Payload: sharerPayload},
-		models.Message{Type: models.MsgTypeMatchMade, Payload: listenerPayload}
-}
-
-// notifyMatch sends match notification to both parties
-func (m *Matcher) notifyMatch(call *models.ActiveCall, share *models.ShareRequest) {
-	// Each side gets its own credential: the username carries the account id, so an
-	// allocation in coturn's log traces back to whoever made it, and one expiring does
-	// not take the other down.
-	//
-	// This used to be `// TODO: Generate TURN credentials` above a hardcoded STUN-only
-	// list, which is why automatically matched calls dropped the instant they
-	// connected. With no relay offered, ICE fails for any pair that cannot reach each
-	// other directly — carrier NAT, mobile data, a WiFi with client isolation — and the
-	// app maps WebRTCState.FAILED to CallState.ENDED and leaves the call screen. The
-	// server side was never the problem: coturn works, and the accept-preview path in
-	// hub.go has always sent proper credentials. This path simply never told the phones
-	// the relay existed.
-	sharerTurn := m.hub.TurnServersFor(call.SharerID)
-	listenerTurn := m.hub.TurnServersFor(call.ListenerID)
-
-	sharerMsg, listenerMsg := buildMatchMadeMessages(call, share, sharerTurn, listenerTurn)
-
-	m.hub.SendToClient(call.SharerID, sharerMsg)
-	m.hub.SendToClient(call.ListenerID, listenerMsg)
-}
-
+// The matcher's job stops at offering the share to a listener. The listener accepting
+// is what creates a call.

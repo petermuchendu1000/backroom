@@ -5,24 +5,25 @@ import (
 	"encoding/json"
 	"time"
 
-	"github.com/redis/go-redis/v9"
 	"github.com/ongero/ws-signaling/internal/models"
+	"github.com/redis/go-redis/v9"
 )
 
 // Redis key prefixes
 const (
-	KeyPrefixShare           = "share:"              // share:{id} -> ShareRequest JSON
-	KeyPrefixListener        = "listener:"           // listener:{userId} -> ListenerInfo JSON
-	KeyPrefixCall            = "call:"               // call:{id} -> ActiveCall JSON
-	KeyPrefixUserCall        = "user_call:"          // user_call:{userId} -> call_id
-	KeyPrefixShareDeclined   = "share_declined:"     // share_declined:{shareId} -> Set of listener IDs who declined
-	KeyPrefixReport          = "report:"             // report:{id} -> Report JSON
-	KeyPrefixBlockedUsers    = "blocked_users:"      // blocked_users:{userId} -> Set of blocked user IDs
-	KeyPrefixFcmToken        = "fcm_token:"          // fcm_token:{userId} -> FCM token string
-	KeyShareQueue            = "share_queue"         // Sorted set of pending shares
-	KeyAvailableListeners    = "available_listeners" // Set of available listener IDs
-	KeyPubSubMatch           = "pubsub:match"        // Pub/sub channel for matches
-	KeyPubSubSignal          = "pubsub:signal"       // Pub/sub channel for signaling
+	KeyPrefixShare          = "share:"                 // share:{id} -> ShareRequest JSON
+	KeyPrefixListener       = "listener:"              // listener:{userId} -> ListenerInfo JSON
+	KeyPrefixCall           = "call:"                  // call:{id} -> ActiveCall JSON
+	KeyPrefixUserCall       = "user_call:"             // user_call:{userId} -> call_id
+	KeyPrefixShareDeclined  = "share_declined:"        // share_declined:{shareId} -> Set of listener IDs who declined
+	KeyPrefixReport         = "report:"                // report:{id} -> Report JSON
+	KeyPrefixBlockedUsers   = "blocked_users:"         // blocked_users:{userId} -> Set of blocked user IDs
+	KeyPrefixFcmToken       = "fcm_token:"             // fcm_token:{userId} -> FCM token string
+	KeyShareQueue           = "share_queue"            // Sorted set of pending shares
+	KeyAvailableListeners   = "available_listeners"    // Set of available listener IDs
+	KeyTextCapableListeners = "listeners_text_capable" // Set of listener IDs whose build can hold a text call
+	KeyPubSubMatch          = "pubsub:match"           // Pub/sub channel for matches
+	KeyPubSubSignal         = "pubsub:signal"          // Pub/sub channel for signaling
 )
 
 // Client wraps redis client with helper methods
@@ -103,6 +104,33 @@ func (c *Client) RemoveAvailableListener(ctx context.Context, userID string) err
 
 // GetAvailableListeners returns all available listener IDs
 func (c *Client) GetAvailableListeners(ctx context.Context) ([]string, error) {
+	return c.SMembers(ctx, KeyAvailableListeners).Result()
+}
+
+// SetListenerTextCapable records whether this listener's build can hold a text call.
+//
+// Every copy of the app installed before Quiet Mode existed says nothing about modes,
+// so it is absent from this set and will never be offered a text share. That is the
+// whole point: such a listener would accept, open a microphone, and sit in silence
+// opposite someone typing, with no way for either of them to work out why.
+func (c *Client) SetListenerTextCapable(ctx context.Context, userID string, capable bool) error {
+	if capable {
+		return c.SAdd(ctx, KeyTextCapableListeners, userID).Err()
+	}
+	return c.SRem(ctx, KeyTextCapableListeners, userID).Err()
+}
+
+// GetAvailableListenersForMode returns the listeners eligible for a share in this
+// mode — one Redis round trip either way.
+//
+// For text that is the intersection of the available set and the text-capable set,
+// computed by Redis with SINTER rather than by fetching the available set and asking
+// about each member in turn. The naive form is a round trip per listener on every
+// matching tick, 500ms apart, forever.
+func (c *Client) GetAvailableListenersForMode(ctx context.Context, mode models.CallMode) ([]string, error) {
+	if mode == models.CallModeText {
+		return c.SInter(ctx, KeyAvailableListeners, KeyTextCapableListeners).Result()
+	}
 	return c.SMembers(ctx, KeyAvailableListeners).Result()
 }
 

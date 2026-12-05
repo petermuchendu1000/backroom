@@ -16,8 +16,8 @@ import (
 
 // FCMClient handles sending push notifications via Firebase Cloud Messaging
 type FCMClient struct {
-	projectID  string
-	httpClient *http.Client
+	projectID   string
+	httpClient  *http.Client
 	accessToken string
 	tokenExpiry time.Time
 }
@@ -25,10 +25,10 @@ type FCMClient struct {
 // FCMMessage represents a push notification message
 type FCMMessage struct {
 	Message struct {
-		Token string            `json:"token"`
-		Data  map[string]string `json:"data,omitempty"`
-		Notification *Notification `json:"notification,omitempty"`
-		Android *AndroidConfig `json:"android,omitempty"`
+		Token        string            `json:"token"`
+		Data         map[string]string `json:"data,omitempty"`
+		Notification *Notification     `json:"notification,omitempty"`
+		Android      *AndroidConfig    `json:"android,omitempty"`
 	} `json:"message"`
 }
 
@@ -173,8 +173,8 @@ func (c *FCMClient) SendToDevice(ctx context.Context, fcmToken string, data map[
 }
 
 // SendIncomingPreview sends an incoming call preview notification
-func (c *FCMClient) SendIncomingPreview(ctx context.Context, fcmToken string, shareID, topic, tone, previewText string, durationMinutes, countdownSeconds int) error {
-	log.Printf("📞 Sending incoming preview push for share: %s", shareID)
+func (c *FCMClient) SendIncomingPreview(ctx context.Context, fcmToken string, shareID, topic, tone, previewText, mode string, durationMinutes, countdownSeconds int) error {
+	log.Printf("📞 Sending incoming preview push for share: %s (mode: %s)", shareID, mode)
 
 	data := map[string]string{
 		"type":             "incomingPreview",
@@ -182,12 +182,21 @@ func (c *FCMClient) SendIncomingPreview(ctx context.Context, fcmToken string, sh
 		"topic":            topic,
 		"tone":             tone,
 		"previewText":      previewText,
+		"mode":             mode,
 		"durationMinutes":  fmt.Sprintf("%d", durationMinutes),
 		"countdownSeconds": fmt.Sprintf("%d", countdownSeconds),
 	}
 
+	// The push is read on a lock screen, so the mode belongs in the words. "Someone
+	// wants to talk" on a text call sets up the wrong expectation before the app is
+	// even open, and the listener finds out by sitting in silence.
+	title := "Someone wants to talk"
+	if mode == "text" {
+		title = "Someone wants to type"
+	}
+
 	notification := &Notification{
-		Title: "Someone wants to talk",
+		Title: title,
 		Body:  fmt.Sprintf("%s • %s • %d min", topic, tone, durationMinutes),
 	}
 
@@ -237,4 +246,3 @@ func (c *FCMClient) SendWakeUp(ctx context.Context, fcmToken string) error {
 	// No notification - silent push
 	return c.SendToDevice(ctx, fcmToken, data, nil)
 }
-

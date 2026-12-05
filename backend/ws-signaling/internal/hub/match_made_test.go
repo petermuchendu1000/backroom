@@ -1,4 +1,4 @@
-package matching
+package hub
 
 import (
 	"encoding/json"
@@ -7,20 +7,24 @@ import (
 	"github.com/ongero/ws-signaling/internal/models"
 )
 
-// This package had no tests, and two separate bugs shipped in the same payload.
+// These tests used to live in internal/matching, against a copy of
+// buildMatchMadeMessages reached only through Matcher.CreateMatch — a function with
+// no callers anywhere in the repository. They passed. They proved nothing, because
+// the code under test never ran: the payload they were asserting on was built, in
+// production, by handlePreviewAccept in this package, from a separate hand-written
+// literal that nothing checked.
 //
-// First, matchMade carried no TURN server: a `// TODO: Generate TURN credentials`
-// above a hardcoded STUN-only list. Peers who could not reach each other directly
-// failed ICE, and the app maps WebRTCState.FAILED to CallState.ENDED — the call ended
-// the moment it connected.
+// That is the failure these tests are now shaped to prevent. Every assertion below
+// is on the function handlePreviewAccept calls at hub.go, so the three ways a
+// matchMade payload has already been shipped broken are each covered by something
+// that can go red:
 //
-// Second, it carried no duration, topic or intent. The app falls back to 10 minutes
-// (SignalingClient optInt default), so a sharer who asked for 30 got 10 and the call
-// ended early via the countdown at InCallScreen.kt:203.
-//
-// Both were invisible because asserting on a matchMade payload used to require a live
-// hub and two connected sockets. buildMatchMadeMessages is pure so these can be
-// ordinary table tests.
+//   - no TURN server, so ICE failed for any pair that could not reach each other
+//     directly and the app turned WebRTCState.FAILED into CallState.ENDED;
+//   - no duration, so a sharer who chose 30 minutes got the client's 10-minute
+//     default and the countdown ended the call early;
+//   - and now, no mode, which would put a phone into a voice call its owner asked to
+//     be a text one.
 
 func testShare() *models.ShareRequest {
 	return &models.ShareRequest{
@@ -30,6 +34,7 @@ func testShare() *models.ShareRequest {
 		Tone:            "gentle",
 		PreviewText:     "lost someone close",
 		DurationMinutes: 30,
+		Mode:            models.CallModeVoice,
 	}
 }
 
@@ -116,6 +121,69 @@ func TestBuildMatchMadeMessages_EachSideGetsItsOwnRoleAndTurnServers(t *testing.
 	}
 	if sp.TurnServers[0].Username == lp.TurnServers[0].Username {
 		t.Error("both sides were given the same credential; each must carry its own account id")
+	}
+}
+
+// The mode decides whether each phone opens a microphone or a keyboard. Both sides
+// must be told the same thing: if they disagree, one person talks into a call the
+// other is typing into, and neither has any way to see why.
+func TestBuildMatchMadeMessages_BothSidesGetTheSameMode(t *testing.T) {
+	for _, mode := range []models.CallMode{models.CallModeVoice, models.CallModeText} {
+		t.Run(string(mode), func(t *testing.T) {
+			share := testShare()
+			share.Mode = mode
+
+			sharerMsg, listenerMsg := buildMatchMadeMessages(testCall(), share, nil, nil)
+			sp := payloadOf(t, sharerMsg)
+			lp := payloadOf(t, listenerMsg)
+
+			if sp.Mode != mode || lp.Mode != mode {
+				t.Errorf("sharer got %q and listener got %q, want both %q", sp.Mode, lp.Mode, mode)
+			}
+		})
+	}
+}
+
+// A share queued before Quiet Mode shipped has no mode field and decodes with the
+// empty string. Passing that straight through would hand both phones a mode neither
+// can act on, in the middle of an upgrade — which is the one moment it would happen.
+func TestBuildMatchMadeMessages_AShareWithNoModeIsAVoiceCall(t *testing.T) {
+	share := testShare()
+	share.Mode = ""
+
+	sharerMsg, listenerMsg := buildMatchMadeMessages(testCall(), share, nil, nil)
+
+	for name, msg := range map[string]models.Message{"sharer": sharerMsg, "listener": listenerMsg} {
+		if got := payloadOf(t, msg).Mode; got != models.CallModeVoice {
+			t.Errorf("%s: Mode = %q, want %q", name, got, models.CallModeVoice)
+		}
+	}
+}
+
+// omitempty is deliberately absent from Mode, because a client cannot tell a dropped
+// field from a server that never knew about modes. Assert it reaches the wire.
+func TestBuildMatchMadeMessages_ModeSurvivesSerialisation(t *testing.T) {
+	share := testShare()
+	share.Mode = models.CallModeText
+
+	sharerMsg, _ := buildMatchMadeMessages(testCall(), share, nil, nil)
+
+	raw, err := json.Marshal(sharerMsg.Payload)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+
+	var decoded map[string]any
+	if err := json.Unmarshal(raw, &decoded); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+
+	got, present := decoded["mode"]
+	if !present {
+		t.Fatalf("mode absent from the wire payload: %s", raw)
+	}
+	if got != "text" {
+		t.Errorf("mode = %v, want \"text\"", got)
 	}
 }
 
