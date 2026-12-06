@@ -595,7 +595,7 @@ fun IncomingPreviewDialog(
                             .padding(horizontal = 12.dp, vertical = 6.dp)
                     ) {
                         Text(
-                            text = "Quiet Mode · typing, no voice",
+                            text = "Chat · no voice",
                             style = MaterialTheme.typography.labelLarge.copy(
                                 fontWeight = FontWeight.SemiBold
                             ),
