@@ -753,13 +753,13 @@ func (h *Hub) handleEndCall(client *Client, payload interface{}) {
 	})
 	log.Printf("📤 Sent call_ended confirmation to %s", client.userID)
 
-	// Clean up Redis
-	// Delete call record
-	h.redis.Del(ctx, "call:"+callID)
-
-	// Delete user-call mappings
-	h.redis.Del(ctx, "user_call:"+call.SharerID)
-	h.redis.Del(ctx, "user_call:"+call.ListenerID)
+	// Clean up Redis. Through the typed helpers rather than hand-built key strings:
+	// these literals were a second copy of the prefixes in internal/redis, and a
+	// rename there would have left them pointing at keys that no longer exist, with
+	// the leak showing up only as slow Redis growth.
+	h.redis.DeleteCall(ctx, callID)
+	h.redis.DeleteUserCall(ctx, call.SharerID)
+	h.redis.DeleteUserCall(ctx, call.ListenerID)
 
 	// Re-add the LISTENER to available set (they can accept new calls)
 	// Note: The listener is the one who was waiting to receive calls

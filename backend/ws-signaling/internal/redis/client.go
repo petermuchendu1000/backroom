@@ -26,6 +26,44 @@ const (
 	KeyPubSubSignal         = "pubsub:signal"          // Pub/sub channel for signaling
 )
 
+// Expiries for the keys that describe one episode rather than one person.
+//
+// These are BACKSTOPS, not the mechanism. A share that is accepted or expires is
+// deleted by DeleteShare, and a call that is ended gracefully is deleted by
+// handleEndCall. The backstop is for the paths that delete nothing: a socket drop,
+// an app kill, a crash, a flight-mode toggle mid-call. Those run unregister, which
+// touches only the availability sets, so before this every ungraceful disconnect
+// left share:, call: and user_call: in Redis forever.
+//
+// Both numbers are deliberately several times the real lifetime they cover. Too
+// long only delays a cleanup that something else usually does first; too short
+// deletes live state underneath a running call, which is the far worse failure and
+// would present as a call that drops for no reason.
+const (
+	// ShareTTL covers share: and share_declined:.
+	//
+	// A share declares its own death: ExpiresAt is set to five minutes out when it
+	// is created, and the matcher compares against that field rather than against
+	// the key's existence. So this must comfortably exceed five minutes, or Redis
+	// removes the key first and the user is told "share not found" instead of
+	// "share expired" — a different and more confusing error from a different
+	// branch.
+	ShareTTL = 15 * time.Minute
+
+	// CallTTL covers call: and user_call:.
+	//
+	// The longest call the server will allow is maxDurationMinutes = 30 in
+	// internal/hub/duration.go. This is four times that, so a call at the maximum
+	// length plus setup, teardown and a stalled client is nowhere near it.
+	//
+	// WHEN CHAT STOPS BEING TIME-LIMITED, THIS BECOMES WRONG: a conversation that
+	// outlives the TTL would have its state deleted underneath it. At that point
+	// the key has to be refreshed while the call is live, or the call state has to
+	// move out of Redis. internal/hub/ttl_test.go fails if the maximum duration
+	// ever climbs near this value, so the change cannot land quietly.
+	CallTTL = 2 * time.Hour
+)
+
 // Client wraps redis client with helper methods
 type Client struct {
 	*redis.Client
@@ -141,7 +179,7 @@ func (c *Client) IsListenerAvailable(ctx context.Context, userID string) (bool, 
 
 // SetShare stores a share request
 func (c *Client) SetShare(ctx context.Context, shareID string, data []byte) error {
-	return c.Set(ctx, KeyPrefixShare+shareID, data, 0).Err()
+	return c.Set(ctx, KeyPrefixShare+shareID, data, ShareTTL).Err()
 }
 
 // GetShare retrieves a share request
@@ -162,7 +200,7 @@ func (c *Client) DeleteShare(ctx context.Context, shareID string) error {
 
 // SetCall stores an active call
 func (c *Client) SetCall(ctx context.Context, callID string, data []byte) error {
-	return c.Set(ctx, KeyPrefixCall+callID, data, 0).Err()
+	return c.Set(ctx, KeyPrefixCall+callID, data, CallTTL).Err()
 }
 
 // GetCall retrieves an active call
@@ -183,9 +221,14 @@ func (c *Client) GetActiveCall(ctx context.Context, callID string) (*models.Acti
 	return &call, nil
 }
 
+// DeleteCall removes an active call.
+func (c *Client) DeleteCall(ctx context.Context, callID string) error {
+	return c.Del(ctx, KeyPrefixCall+callID).Err()
+}
+
 // SetUserCall maps a user to their active call
 func (c *Client) SetUserCall(ctx context.Context, userID, callID string) error {
-	return c.Set(ctx, KeyPrefixUserCall+userID, callID, 0).Err()
+	return c.Set(ctx, KeyPrefixUserCall+userID, callID, CallTTL).Err()
 }
 
 // GetUserCall gets the active call for a user
@@ -205,7 +248,14 @@ func (c *Client) PublishMessage(ctx context.Context, channel string, message []b
 
 // AddDeclinedListener records that a listener declined a share
 func (c *Client) AddDeclinedListener(ctx context.Context, shareID, listenerID string) error {
-	return c.SAdd(ctx, KeyPrefixShareDeclined+shareID, listenerID).Err()
+	// A set member cannot carry its own expiry, so the key gets one on every write.
+	// Re-arming it is correct here: the set is only useful while its share is, and
+	// a share being declined again means that share is still in play.
+	pipe := c.Pipeline()
+	pipe.SAdd(ctx, KeyPrefixShareDeclined+shareID, listenerID)
+	pipe.Expire(ctx, KeyPrefixShareDeclined+shareID, ShareTTL)
+	_, err := pipe.Exec(ctx)
+	return err
 }
 
 // HasListenerDeclined checks if a listener has already declined a share
@@ -218,7 +268,13 @@ func (c *Client) ClearDeclinedListeners(ctx context.Context, shareID string) err
 	return c.Del(ctx, KeyPrefixShareDeclined+shareID).Err()
 }
 
-// StoreReport stores a user report
+// StoreReport stores a user report.
+//
+// No expiry, deliberately. A report is the evidence behind a moderation decision,
+// and a report that quietly deletes itself is a safety regression, not a tidy-up.
+// (It should not live in Redis at all — this deployment runs redis:7-alpine with
+// RDB snapshotting and no appendonly, so a crash can lose recent reports. Moving
+// reports to Postgres is tracked separately; adding a TTL here would hide that.)
 func (c *Client) StoreReport(ctx context.Context, report models.Report) error {
 	data, err := json.Marshal(report)
 	if err != nil {
@@ -227,7 +283,11 @@ func (c *Client) StoreReport(ctx context.Context, report models.Report) error {
 	return c.Set(ctx, KeyPrefixReport+report.ID, data, 0).Err()
 }
 
-// BlockUser adds a user to the blocker's blocked list
+// BlockUser adds a user to the blocker's blocked list.
+//
+// No expiry, deliberately. Someone who blocks another user is not told when that
+// lapses and would not expect it to; a block that times out silently puts a person
+// back in contact with someone they chose to get away from.
 func (c *Client) BlockUser(ctx context.Context, blockerID, blockedID string) error {
 	return c.SAdd(ctx, KeyPrefixBlockedUsers+blockerID, blockedID).Err()
 }
