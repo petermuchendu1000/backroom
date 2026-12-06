@@ -36,11 +36,28 @@ const (
 
 // Client represents a connected WebSocket client
 type Client struct {
-	hub      *Hub
-	conn     *websocket.Conn
-	send     chan []byte
+	hub  *Hub
+	conn *websocket.Conn
+
+	// send carries outbound frames to WritePump. It is NEVER closed: it has several
+	// senders (the hub goroutine, the matcher goroutine, the greeting goroutine) and
+	// closing a channel out from under a sender panics, which with no recover() in
+	// this service kills the process for every connected user.
+	send chan []byte
+
+	// closing is the shutdown signal instead. Nothing ever sends on it, so closing
+	// it is safe from anywhere; closeOnce makes a second close a no-op, which the
+	// force-close-on-reconnect path would otherwise cause.
+	closing   chan struct{}
+	closeOnce sync.Once
+
 	userID   string
 	isSharer bool // true if currently in sharer role
+}
+
+// close signals WritePump to stop. Idempotent and safe from any goroutine.
+func (c *Client) close() {
+	c.closeOnce.Do(func() { close(c.closing) })
 }
 
 // Hub manages all WebSocket clients and message routing
@@ -109,8 +126,9 @@ func (h *Hub) Run() {
 			h.mu.Lock()
 			// Close existing connection for same user (only one connection allowed)
 			if existing, ok := h.clients[client.userID]; ok {
-				close(existing.send)
-				existing.conn.Close()
+				// Signal, never close(existing.send): the matcher and greeting
+				// goroutines may be mid-send on it. WritePump closes the socket.
+				existing.close()
 			}
 			h.clients[client.userID] = client
 			h.mu.Unlock()
@@ -120,7 +138,7 @@ func (h *Hub) Run() {
 			h.mu.Lock()
 			if existing, ok := h.clients[client.userID]; ok && existing == client {
 				delete(h.clients, client.userID)
-				close(client.send)
+				client.close()
 				// Remove from available listeners when disconnecting
 				go func(userID string) {
 					ctx := context.Background()
@@ -886,9 +904,25 @@ func (h *Hub) sendToClient(userID string, msg models.Message) bool {
 	}
 
 	select {
+	case <-client.closing:
+		// Registered but on its way out. Saying so beats queueing into a buffer
+		// that WritePump has already stopped draining.
+		log.Printf("❌ DROPPED %s for %s: connection is closing", msg.Type, userID)
+		return false
+	default:
+	}
+
+	select {
 	case client.send <- data:
 		return true
 	default:
+		// Sixteen of this function's seventeen callers ignore the result, so a drop
+		// that is not logged here is a drop nobody ever learns about: an SDP answer
+		// or an ICE candidate vanishes and the call just fails to connect, with
+		// nothing in any log to say why. The buffer is 256 frames and a call uses a
+		// few dozen, so reaching this means the socket is wedged, not busy.
+		log.Printf("❌ DROPPED %s for %s: send buffer full (%d queued)",
+			msg.Type, userID, len(client.send))
 		return false
 	}
 }
@@ -912,10 +946,11 @@ func (h *Hub) sendError(client *Client, code, message string) {
 // RegisterClient registers a new client connection
 func (h *Hub) RegisterClient(conn *websocket.Conn, userID string) *Client {
 	client := &Client{
-		hub:    h,
-		conn:   conn,
-		send:   make(chan []byte, 256),
-		userID: userID,
+		hub:     h,
+		conn:    conn,
+		send:    make(chan []byte, 256),
+		closing: make(chan struct{}),
+		userID:  userID,
 	}
 
 	h.register <- client
@@ -991,13 +1026,15 @@ func (c *Client) WritePump() {
 
 	for {
 		select {
-		case message, ok := <-c.send:
+		case <-c.closing:
+			// The hub is done with this connection. The deferred conn.Close() below
+			// is what actually tears the socket down.
 			c.conn.SetWriteDeadline(time.Now().Add(writeWait))
-			if !ok {
-				// Hub closed the channel
-				c.conn.WriteMessage(websocket.CloseMessage, []byte{})
-				return
-			}
+			c.conn.WriteMessage(websocket.CloseMessage, []byte{})
+			return
+
+		case message := <-c.send:
+			c.conn.SetWriteDeadline(time.Now().Add(writeWait))
 
 			// Send this message
 			if err := c.conn.WriteMessage(websocket.TextMessage, message); err != nil {

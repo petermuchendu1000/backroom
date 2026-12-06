@@ -72,7 +72,7 @@ jobs:
       # would have let 60 tests disappear without turning CI red. Raise it in the
       # same commit that adds tests.
       #
-      # 70 = the count on this commit, measured by this same awk line.
+      # 84 = the count on this commit, measured by this same awk line.
       #
       # pipefail is required: without it `tee` returns 0 and a genuine test failure
       # is swallowed.
@@ -84,7 +84,7 @@ jobs:
           executed=$(awk '/--- (PASS|FAIL):/ {n++} END {print n+0}' "$log")
           skipped=$(awk '/--- SKIP:/ {n++} END {print n+0}' "$log")
           echo "Go: $executed test(s)/subtest(s) executed, $skipped skipped"
-          test "$executed" -ge 70
+          test "$executed" -ge 84
           test "$skipped" -eq 0
 
   rest-api:
