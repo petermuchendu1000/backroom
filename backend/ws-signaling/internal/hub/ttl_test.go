@@ -2,6 +2,7 @@ package hub
 
 import (
 	"context"
+	"encoding/json"
 	"testing"
 	"time"
 
@@ -67,10 +68,10 @@ func TestCallKeysExpire(t *testing.T) {
 	rdb, mr := ttlHub(t)
 	ctx := context.Background()
 
-	if err := rdb.SetCall(ctx, "c1", []byte(`{"id":"c1"}`)); err != nil {
+	if err := rdb.SetCall(ctx, "c1", []byte(`{"id":"c1"}`), models.CallModeVoice); err != nil {
 		t.Fatal(err)
 	}
-	if err := rdb.SetUserCall(ctx, "u1", "c1"); err != nil {
+	if err := rdb.SetUserCall(ctx, "u1", "c1", models.CallModeVoice); err != nil {
 		t.Fatal(err)
 	}
 
@@ -87,13 +88,12 @@ func TestCallKeysExpire(t *testing.T) {
 	}
 }
 
-// The coupling that will break when chat stops being time-limited.
+// CallTTL is a backstop sized against the longest VOICE call the server allows.
+// Raise maxDurationMinutes and the backstop becomes a deletion of live state
+// instead, so this test is here to stop that landing quietly.
 //
-// CallTTL is a backstop sized against the longest call the server allows. Raise
-// maxDurationMinutes — or remove the limit, which is the direction this product is
-// going — and the backstop becomes a deletion of live state instead. This test is
-// here so that change cannot land quietly: when it fails, the call key must be
-// refreshed while the call runs, or call state must leave Redis.
+// Chat no longer rides on this number. It is untimed, and takes TextCallTTL — see
+// TestAChatGetsAnExpiryThatOutlastsASitting below.
 func TestCallTTLStillComfortablyExceedsTheLongestCall(t *testing.T) {
 	longest := time.Duration(maxDurationMinutes) * time.Minute
 
@@ -182,6 +182,103 @@ func TestHandlePreviewAccept_ExpiresEveryKeyItWrites(t *testing.T) {
 		if got <= longest {
 			t.Errorf("%s expires in %v, inside the %v a call may legitimately run — "+
 				"live state would be deleted under a call in progress", key, got, longest)
+		}
+	}
+}
+
+// Chat is untimed, so the voice backstop would delete a long conversation's state
+// from underneath it. The comment on CallTTL predicted this exact breakage before
+// the limit was lifted; these are the tests that hold the other end of it.
+//
+// Asserted on what the HANDLER leaves in Redis, not on what SetCall does when a
+// test calls it directly. That distinction is the whole reason the previous TTL
+// commit shipped a bug: its test called the helper, the helper was correct, and the
+// handler that nobody tested hand-built the key with no expiry at all.
+func TestAChatGetsAnExpiryThatOutlastsASitting(t *testing.T) {
+	h, _, mr := ttlHubForCall(t)
+
+	seedShare(t, h.redis, acceptedShare(models.CallModeText))
+	connect(t, h, "sharer-1")
+	listener := connect(t, h, "listener-2")
+
+	h.handlePreviewAccept(listener, map[string]interface{}{"shareId": "share-1"})
+
+	callID, err := h.redis.GetUserCall(context.Background(), "sharer-1")
+	if err != nil {
+		t.Fatalf("no user_call: mapping after a chat was created: %v", err)
+	}
+
+	for _, key := range []string{"call:" + callID, "user_call:sharer-1", "user_call:listener-2"} {
+		got := ttlFor(t, mr, key)
+		if got <= redisClient.CallTTL {
+			t.Errorf("%s expires in %v, which is the VOICE backstop or shorter. A chat has "+
+				"no time limit and generates no server traffic once the DataChannel is up, "+
+				"so a conversation running longer than that would have its state deleted "+
+				"underneath it and break for no visible reason.", key, got)
+		}
+		if got != redisClient.TextCallTTL {
+			t.Errorf("%s expires in %v, want TextCallTTL (%v)", key, got, redisClient.TextCallTTL)
+		}
+	}
+}
+
+// And the other direction: lifting chat's limit must not quietly extend voice.
+// A dead voice call's state hanging around for a week is a leak, not a fix.
+func TestAVoiceCallKeepsTheShorterBackstop(t *testing.T) {
+	h, _, mr := ttlHubForCall(t)
+
+	seedShare(t, h.redis, acceptedShare(models.CallModeVoice))
+	connect(t, h, "sharer-1")
+	listener := connect(t, h, "listener-2")
+
+	h.handlePreviewAccept(listener, map[string]interface{}{"shareId": "share-1"})
+
+	callID, err := h.redis.GetUserCall(context.Background(), "sharer-1")
+	if err != nil {
+		t.Fatalf("no user_call: mapping after a voice call was created: %v", err)
+	}
+
+	for _, key := range []string{"call:" + callID, "user_call:sharer-1", "user_call:listener-2"} {
+		if got := ttlFor(t, mr, key); got != redisClient.CallTTL {
+			t.Errorf("%s expires in %v, want CallTTL (%v) — a voice call is bounded by its "+
+				"own limit and does not need a chat's expiry", key, got, redisClient.CallTTL)
+		}
+	}
+}
+
+// A call record written before chat existed has no mode field and decodes to "".
+// It must read as voice: treating it as text would hand dead voice state a week of
+// life, which is the wrong direction to be wrong in.
+func TestACallRecordWithNoModeReadsAsVoice(t *testing.T) {
+	var legacy models.ActiveCall
+	if err := json.Unmarshal([]byte(`{"id":"c1","sharerId":"a","listenerId":"b"}`), &legacy); err != nil {
+		t.Fatal(err)
+	}
+
+	if got := legacy.CallMode(); got != models.CallModeVoice {
+		t.Errorf("a record with no mode read as %q, want %q", got, models.CallModeVoice)
+	}
+	if got := redisClient.CallTTLFor(legacy.CallMode()); got != redisClient.CallTTL {
+		t.Errorf("a record with no mode got a %v expiry, want CallTTL (%v)", got, redisClient.CallTTL)
+	}
+}
+
+// The mode-to-expiry mapping itself, including the empty string no caller should
+// pass but a decoded legacy record produces.
+func TestCallTTLForMapsEachMode(t *testing.T) {
+	cases := []struct {
+		mode models.CallMode
+		want time.Duration
+	}{
+		{models.CallModeVoice, redisClient.CallTTL},
+		{models.CallModeText, redisClient.TextCallTTL},
+		{models.CallMode(""), redisClient.CallTTL},
+		{models.CallMode("something-later"), redisClient.CallTTL},
+	}
+
+	for _, c := range cases {
+		if got := redisClient.CallTTLFor(c.mode); got != c.want {
+			t.Errorf("CallTTLFor(%q) = %v, want %v", c.mode, got, c.want)
 		}
 	}
 }

@@ -580,6 +580,7 @@ func (h *Hub) handlePreviewAccept(client *Client, payload interface{}) {
 		ListenerID: client.userID,
 		StartedAt:  time.Now(),
 		Status:     "active",
+		Mode:       share.CallMode(),
 	}
 
 	// Built by a pure function so the payload can be asserted on without a hub and
@@ -598,16 +599,17 @@ func (h *Hub) handlePreviewAccept(client *Client, payload interface{}) {
 	// Store the active call in Redis for later use (forwarding WebRTC signals)
 	log.Printf("   💾 Storing active call in Redis...")
 	callData, _ := json.Marshal(activeCall)
-	h.redis.SetCall(ctx, callID, callData)
+	h.redis.SetCall(ctx, callID, callData, activeCall.CallMode())
 
 	// Also store user->call mapping for easy lookup.
 	//
-	// Through SetUserCall, so the pair carries CallTTL. These two lines used to
-	// hand-build the key and pass expiration 0, which is how user_call: outlived
-	// every call that did not end in a clean hang-up — the exact leak the TTLs were
-	// added to close, left open because only the delete side was converted.
-	h.redis.SetUserCall(ctx, share.SharerID, callID)
-	h.redis.SetUserCall(ctx, client.userID, callID)
+	// Through SetUserCall, so the pair carries the expiry its mode calls for.
+	// These two lines used to hand-build the key and pass expiration 0, which is how
+	// user_call: outlived every call that did not end in a clean hang-up — the exact
+	// leak the TTLs were added to close, left open because only the delete side was
+	// converted.
+	h.redis.SetUserCall(ctx, share.SharerID, callID, activeCall.CallMode())
+	h.redis.SetUserCall(ctx, client.userID, callID, activeCall.CallMode())
 	log.Printf("   ✓ Call stored in Redis")
 
 	log.Printf("═══════════════════════════════════════════════════")

@@ -56,13 +56,37 @@ const (
 	// internal/hub/duration.go. This is four times that, so a call at the maximum
 	// length plus setup, teardown and a stalled client is nowhere near it.
 	//
-	// WHEN CHAT STOPS BEING TIME-LIMITED, THIS BECOMES WRONG: a conversation that
-	// outlives the TTL would have its state deleted underneath it. At that point
-	// the key has to be refreshed while the call is live, or the call state has to
-	// move out of Redis. internal/hub/ttl_test.go fails if the maximum duration
+	// It applies to VOICE calls only. Chat is untimed, so CallTTLFor picks
+	// TextCallTTL instead. internal/hub/ttl_test.go fails if the maximum duration
 	// ever climbs near this value, so the change cannot land quietly.
 	CallTTL = 2 * time.Hour
+
+	// TextCallTTL covers call: and user_call: for a chat, which has no time limit.
+	//
+	// It cannot be a sliding window refreshed by activity, which would be the
+	// obvious answer. Chat content travels peer-to-peer on the WebRTC DataChannel
+	// and the server never sees a frame of it, so after setup a chat that runs for
+	// hours generates no server-side traffic at all — there is nothing to refresh
+	// on. The expiry therefore has to simply outlast any plausible single sitting.
+	//
+	// Seven days, the same shape of over-provisioning as CallTTL: too long only
+	// delays a cleanup that handleEndCall usually does first, while too short
+	// deletes live state underneath a running conversation and presents as a chat
+	// that breaks for no reason. The residual cost is that an abandoned chat's two
+	// keys linger for up to a week; they are a few hundred bytes, and nothing in
+	// the service reads user_call: to decide anything.
+	TextCallTTL = 7 * 24 * time.Hour
 )
+
+// CallTTLFor is the expiry the call keys get for a call of this mode. One function
+// so the voice and chat numbers cannot drift apart across the two call sites that
+// write those keys.
+func CallTTLFor(mode models.CallMode) time.Duration {
+	if mode == models.CallModeText {
+		return TextCallTTL
+	}
+	return CallTTL
+}
 
 // Client wraps redis client with helper methods
 type Client struct {
@@ -199,8 +223,8 @@ func (c *Client) DeleteShare(ctx context.Context, shareID string) error {
 }
 
 // SetCall stores an active call
-func (c *Client) SetCall(ctx context.Context, callID string, data []byte) error {
-	return c.Set(ctx, KeyPrefixCall+callID, data, CallTTL).Err()
+func (c *Client) SetCall(ctx context.Context, callID string, data []byte, mode models.CallMode) error {
+	return c.Set(ctx, KeyPrefixCall+callID, data, CallTTLFor(mode)).Err()
 }
 
 // GetCall retrieves an active call
@@ -227,8 +251,8 @@ func (c *Client) DeleteCall(ctx context.Context, callID string) error {
 }
 
 // SetUserCall maps a user to their active call
-func (c *Client) SetUserCall(ctx context.Context, userID, callID string) error {
-	return c.Set(ctx, KeyPrefixUserCall+userID, callID, CallTTL).Err()
+func (c *Client) SetUserCall(ctx context.Context, userID, callID string, mode models.CallMode) error {
+	return c.Set(ctx, KeyPrefixUserCall+userID, callID, CallTTLFor(mode)).Err()
 }
 
 // GetUserCall gets the active call for a user

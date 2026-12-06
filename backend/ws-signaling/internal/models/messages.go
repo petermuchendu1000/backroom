@@ -216,6 +216,21 @@ type ActiveCall struct {
 	ListenerID string    `json:"listenerId"`
 	StartedAt  time.Time `json:"startedAt"`
 	Status     string    `json:"status"`
+	// Mode is carried on the call record, not only on the share, because the
+	// share is deleted the moment the call is created and the record outlives it.
+	// Redis sizes this key's expiry from the mode: a voice call is bounded by its
+	// limit, a chat is not. Same empty-string problem as ShareRequest.Mode, so
+	// readers go through CallMode() rather than touching this field.
+	Mode CallMode `json:"mode,omitempty"`
+}
+
+// CallMode is the mode of this call, with the empty string read as voice.
+//
+// A call record written before chat existed has no mode field and decodes to "".
+// Reading Mode directly would give that call a text call's expiry, which is the
+// wrong direction to be wrong in: it would keep dead voice state for days.
+func (c *ActiveCall) CallMode() CallMode {
+	return NormalizeCallMode(string(c.Mode))
 }
 
 // ReportPayload is sent when a user reports an issue
