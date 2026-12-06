@@ -33,8 +33,6 @@ services:
   # ============================================
   # REDIS — Cache, queues, presence, pub/sub
   # ============================================
-  # REDIS — Cache, queues, presence, pub/sub
-  # ============================================
   redis:
     image: redis:7-alpine
     container_name: ongero-redis
@@ -43,11 +41,36 @@ services:
       - "6379:6379"
     volumes:
       - redis_data:/data
+      - ./deploy/redis-entrypoint.sh:/usr/local/bin/redis-entrypoint.sh:ro
+    # Durability. Without this Redis runs RDB-only on the image's defaults —
+    # save 3600 1 — so at this product's write rate a single new block or abuse
+    # report can sit in memory, unsaved, for up to an hour. Those are precisely
+    # the two key families internal/redis/client.go deliberately gives NO expiry:
+    # the ones meant to outlive everything else in there. `docker compose restart`
+    # is clean; an OOM kill, a `docker kill` or a power cut is not.
+    #
+    # It is NOT `command: redis-server --appendonly yes`. That makes Redis load
+    # the absent (therefore empty) AOF, never look at dump.rdb, and come up with
+    # DBSIZE 0 while logging "Ready to accept connections" — verified on 7.0.15,
+    # and src/server.c loadDataFromDisk() is identical in the 7.4 this image
+    # ships. Deployed onto the existing volume it would delete every block and
+    # every report, silently. The script enables AOF the way Redis documents it
+    # — on a running server, from live memory — once, then verifies the result
+    # against the RDB and refuses to start if a key went missing. It never
+    # deletes dump.rdb. deploy/test-redis-durability.sh covers it, including a
+    # red control that asserts the naive path still loses the data.
+    entrypoint: ["/bin/sh", "/usr/local/bin/redis-entrypoint.sh"]
+    # Clears the image's CMD ["redis-server"]. Overriding `entrypoint` does not
+    # clear CMD, and it would arrive as a stray trailing argument.
+    command: []
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 10s
       timeout: 5s
       retries: 5
+      # The one-time conversion runs before the server accepts connections, so
+      # the first checks after a deploy onto an existing volume legitimately fail.
+      start_period: 30s
 
   # ============================================
   # COTURN — TURN/STUN server for WebRTC

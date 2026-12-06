@@ -87,6 +87,35 @@ jobs:
           test "$executed" -ge 89
           test "$skipped" -eq 0
 
+  # Redis is where blocked_users:* and report:* live, and they are the only keys
+  # given no expiry — the ones meant to outlive everything else in there. On the
+  # image defaults Redis is RDB-only with save 3600 1, so one new block can sit
+  # unsaved for an hour. deploy/redis-entrypoint.sh enables AOF, and has to do it
+  # WITHOUT the naive `--appendonly yes`, which makes Redis ignore an existing
+  # dump.rdb and silently come up empty.
+  #
+  # That is the kind of thing nobody re-tests by hand. The suite includes a red
+  # control asserting the naive path still loses the data, so if Redis ever
+  # changes this behaviour CI says so instead of the fix quietly becoming cargo.
+  redis-durability:
+    name: redis durability (shell)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # The runner image ships redis-cli but not redis-server. The test refuses to
+      # report success without a real one rather than skipping, so this is required.
+      - name: Install Redis
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y redis-server
+          # No need to stop the service apt starts: the suite runs on port 7401
+          # and the entrypoint's own temporary server is on a unix socket.
+          redis-server --version
+
+      - name: Test the Redis entrypoint
+        run: sh deploy/test-redis-durability.sh
+
   rest-api:
     name: rest-api (NestJS)
     runs-on: ubuntu-latest

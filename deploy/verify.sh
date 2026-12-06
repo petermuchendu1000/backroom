@@ -408,6 +408,78 @@ for col in provider reference; do
 done
 
 # -------------------------------------------------------------------------
+head_ "7b. Redis will survive losing the machine"
+# -------------------------------------------------------------------------
+# blocked_users:* and report:* are the only keys in Redis with no expiry — they
+# are meant to outlive everything else in there. On the image defaults Redis is
+# RDB-only with save 3600 1, so at this write rate one new block or report can
+# sit in memory for an hour and die with an OOM kill or a power cut.
+#
+# deploy/redis-entrypoint.sh turns on AOF without destroying the existing
+# dataset. These checks prove it is in force on THIS deploy, which neither the
+# local test suite nor a green `up -d` can tell you.
+DC="docker compose -f docker-compose.yml -f docker-compose.prod.yml"
+
+redis_cfg() { $DC exec -T redis redis-cli CONFIG GET "$1" | tr -d '\r' | tail -1; }
+redis_info() {
+  $DC exec -T redis redis-cli INFO persistence | tr -d '\r' \
+    | awk -F: -v k="$1" '$1 == k { print $2 }'
+}
+
+ao=$(redis_cfg appendonly)
+if [ "$ao" = "yes" ]; then
+  ok "Redis appendonly is on"
+else
+  bad "Redis appendonly is '$ao' — up to an hour of blocks and reports is held only in memory"
+fi
+
+fs=$(redis_cfg appendfsync)
+if [ "$fs" = "everysec" ]; then
+  ok "Redis appendfsync is everysec"
+else
+  bad "Redis appendfsync is '$fs' (expected everysec)"
+fi
+
+# CONFIG GET says what was asked for; aof_enabled says what the server is doing.
+ae=$(redis_info aof_enabled)
+if [ "$ae" = "1" ]; then
+  ok "Redis reports AOF active (aof_enabled:1)"
+else
+  bad "Redis reports aof_enabled:$ae despite the configuration — AOF is not actually running"
+fi
+
+# An AOF that is on but failing to write is worse than one that is off, because
+# nothing else complains.
+aw=$(redis_info aof_last_write_status)
+if [ "$aw" = "ok" ]; then
+  ok "the last AOF write succeeded"
+else
+  bad "aof_last_write_status is '$aw' — Redis is accepting writes it cannot persist"
+fi
+
+# The AOF has to be on the VOLUME, not in the container's own filesystem, or it
+# is thrown away with the container it was protecting against losing.
+if $DC exec -T redis test -f /data/appendonlydir/appendonly.aof.manifest; then
+  ok "the AOF lives on the redis_data volume"
+else
+  bad "no AOF manifest under /data — the append log is not on the persistent volume"
+fi
+
+# Catches a half-applied deploy: compose updated, working tree not pulled, so the
+# container is running an older entrypoint than the one in this checkout.
+if [ -f deploy/redis-entrypoint.sh ]; then
+  want=$(sha256sum deploy/redis-entrypoint.sh | cut -c1-12)
+  got=$($DC exec -T redis sha256sum /usr/local/bin/redis-entrypoint.sh | cut -c1-12)
+  if [ "$want" = "$got" ]; then
+    ok "the container's redis entrypoint matches this checkout ($want)"
+  else
+    bad "the container is running a DIFFERENT redis entrypoint (checkout $want, container $got) — git pull and recreate"
+  fi
+else
+  bad "deploy/redis-entrypoint.sh is missing from this checkout"
+fi
+
+# -------------------------------------------------------------------------
 head_ "8. Webhook signing is configured"
 # -------------------------------------------------------------------------
 whsec=$(docker compose -f docker-compose.yml -f docker-compose.prod.yml \
