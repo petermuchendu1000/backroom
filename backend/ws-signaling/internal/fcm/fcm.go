@@ -192,7 +192,7 @@ func (c *FCMClient) SendIncomingPreview(ctx context.Context, fcmToken string, sh
 	// even open, and the listener finds out by sitting in silence.
 	title := "Someone wants to talk"
 	if mode == "text" {
-		title = "Someone wants to type"
+		title = "Someone wants to chat"
 	}
 
 	notification := &Notification{
