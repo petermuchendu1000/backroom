@@ -374,7 +374,7 @@ class ListenerService : Service() {
         )
 
         val notification = NotificationCompat.Builder(this, CHANNEL_ID_INCOMING)
-            .setContentTitle("Someone wants to talk")
+            .setContentTitle(preview.mode.incomingTitle)
             .setContentText("${preview.topic} • ${preview.tone} • ${preview.durationMinutes} min")
             .setStyle(NotificationCompat.BigTextStyle()
                 .bigText("\"${preview.previewText}\"\n\n${preview.topic} • ${preview.tone} • ${preview.durationMinutes} min"))

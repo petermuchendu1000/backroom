@@ -10,6 +10,7 @@ import androidx.core.app.NotificationCompat
 import com.ongero.app.MainActivity
 import com.ongero.app.R
 import com.ongero.app.data.network.CallManager
+import com.ongero.app.data.network.CallMode
 import com.google.firebase.messaging.FirebaseMessagingService
 import com.google.firebase.messaging.RemoteMessage
 import kotlinx.coroutines.CoroutineScope
@@ -117,6 +118,12 @@ class OngeroMessagingService : FirebaseMessagingService() {
         val previewText = data["previewText"] ?: ""
         val durationMinutes = data["durationMinutes"]?.toIntOrNull() ?: 10
         val countdownSeconds = data["countdownSeconds"]?.toIntOrNull() ?: 30
+        // The server puts the mode in the data payload so this notification can say
+        // what is actually being offered. It was being read past, and every chat
+        // request arrived on the lock screen titled "Someone wants to talk".
+        // fromWire defaults to VOICE, so a push from a server that predates Quiet
+        // Mode still reads correctly.
+        val mode = CallMode.fromWire(data["mode"])
 
         Log.d(TAG, "   ShareId: $shareId")
         Log.d(TAG, "   Topic: $topic")
@@ -133,7 +140,7 @@ class OngeroMessagingService : FirebaseMessagingService() {
         }
 
         // Also show a notification immediately (in case service takes time to connect)
-        showIncomingPreviewNotification(shareId, topic, tone, previewText, durationMinutes)
+        showIncomingPreviewNotification(shareId, topic, tone, previewText, durationMinutes, mode)
     }
 
     /**
@@ -195,7 +202,8 @@ class OngeroMessagingService : FirebaseMessagingService() {
         topic: String,
         tone: String,
         previewText: String,
-        durationMinutes: Int
+        durationMinutes: Int,
+        mode: CallMode
     ) {
         Log.d(TAG, "🔔 Showing incoming preview notification")
 
@@ -235,7 +243,7 @@ class OngeroMessagingService : FirebaseMessagingService() {
         }
 
         val notification = NotificationCompat.Builder(this, CHANNEL_ID_FCM)
-            .setContentTitle("Someone wants to talk")
+            .setContentTitle(mode.incomingTitle)
             .setContentText(contentText)
             .setStyle(NotificationCompat.BigTextStyle()
                 .bigText("\"$previewText\"\n\n$contentText"))

@@ -27,6 +27,7 @@ ROOT = Path(__file__).resolve().parents[2]
 
 GO_MODELS = "backend/ws-signaling/internal/models/messages.go"
 KT_CLIENT = "app/src/main/java/com/ongero/app/data/network/SignalingClient.kt"
+GO_FCM = "backend/ws-signaling/internal/fcm/fcm.go"
 
 # The modes that must exist on both sides, by the name each language gives them.
 #   logical name -> (Go constant, Kotlin enum constant)
@@ -63,6 +64,48 @@ def kotlin_modes(source):
             "       do not delete it."
         )
     return dict(re.findall(r'^\s*(\w+)\("([^"]*)"\)', body.group(1), re.MULTILINE))
+
+
+def go_titles(source):
+    """{mode: title} from SendIncomingPreview's `title :=` / `title =` lines."""
+    body = re.search(
+        r"func \(c \*FCMClient\) SendIncomingPreview\(.*?\n\}", source, re.DOTALL
+    )
+    if not body:
+        sys.exit(
+            f"FAIL: could not find SendIncomingPreview in {GO_FCM}.\n"
+            "       If it was renamed, update this guard too — do not delete it."
+        )
+    text = body.group(0)
+    titles = {}
+    default = re.search(r'title\s*:=\s*"([^"]*)"', text)
+    if default:
+        titles["voice"] = default.group(1)
+    # `if mode == "text" { title = "..." }`
+    for mode, title in re.findall(
+        r'if\s+mode\s*==\s*"([^"]*)"\s*\{\s*\n\s*title\s*=\s*"([^"]*)"', text
+    ):
+        titles[mode] = title
+    return titles
+
+
+def kotlin_titles(source):
+    """{enum constant lowercased: title} from CallMode.incomingTitle's when-branches."""
+    body = re.search(
+        r"val\s+incomingTitle\s*:\s*String\s*\n?\s*get\(\)\s*=\s*when\s*\(this\)\s*\{(.*?)\n\s*\}",
+        source,
+        re.DOTALL,
+    )
+    if not body:
+        sys.exit(
+            f"FAIL: could not find CallMode.incomingTitle in {KT_CLIENT}.\n"
+            "       This is the single definition of the listener-facing title.\n"
+            "       If it moved, update this guard too — do not delete it."
+        )
+    return {
+        name.lower(): title
+        for name, title in re.findall(r'(\w+)\s*->\s*"([^"]*)"', body.group(1))
+    }
 
 
 def main():
@@ -110,6 +153,28 @@ def main():
             f"    If a mode was added, add it to both and to MODES in this script."
         )
 
+    # The listener-facing title is the other string these two languages must agree
+    # on, and it has already drifted once: the server learned to say "Someone wants
+    # to chat" for a text share while three places on the phone — both notification
+    # builders and the in-app dialog — still said "Someone wants to talk". The push
+    # is what a locked phone shows, so the drift was invisible in the app.
+    go_t = go_titles(read(GO_FCM))
+    kt_t = kotlin_titles(read(KT_CLIENT))
+
+    for logical in MODES:
+        g, k = go_t.get(logical), kt_t.get(logical)
+        if g is None:
+            problems.append(f"{GO_FCM}: no push title for mode '{logical}'")
+        if k is None:
+            problems.append(f"{KT_CLIENT}: CallMode.incomingTitle has no branch for '{logical}'")
+        if g is not None and k is not None and g != k:
+            problems.append(
+                f"the listener-facing title for '{logical}' disagrees:\n"
+                f"    {GO_FCM} (lock screen): {g!r}\n"
+                f"    {KT_CLIENT} (in app):    {k!r}\n"
+                f"    These are the same moment seen from two places."
+            )
+
     if problems:
         print("FAIL: the call modes are not shared between the server and the app.\n")
         for p in problems:
@@ -123,6 +188,8 @@ def main():
 
     agreed = ", ".join(f"{k}={go[v[0]]!r}" for k, v in sorted(MODES.items()))
     print(f"OK: the server and the app agree on every call mode ({agreed}).")
+    titles = ", ".join(f"{k}={go_t[k]!r}" for k in sorted(MODES) if k in go_t)
+    print(f"OK: and on every listener-facing title ({titles}).")
     return 0
 
 

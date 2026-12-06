@@ -87,6 +87,25 @@ enum class CallMode(val wire: String) {
     VOICE("voice"),
     TEXT("text");
 
+    /**
+     * What the listener is told when this share arrives.
+     *
+     * One definition, because this sentence was written in four places across two
+     * languages and three of them never learned about text mode: the lock-screen
+     * push built by OngeroMessagingService, the one built by ListenerService, and
+     * the in-app dialog. The server sends `mode` in the FCM data payload precisely
+     * so the phone can get this right, and the phone was dropping it and titling a
+     * chat request "Someone wants to talk".
+     *
+     * "wants", not "needs", in both: the app cannot know what someone needs, and
+     * telling a listener that it does puts a thumb on the scale of their decision.
+     */
+    val incomingTitle: String
+        get() = when (this) {
+            VOICE -> "Someone wants to talk"
+            TEXT -> "Someone wants to chat"
+        }
+
     companion object {
         /**
          * Reads a mode off the wire, defaulting to [VOICE].

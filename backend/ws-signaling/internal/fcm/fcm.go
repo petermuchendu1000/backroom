@@ -124,7 +124,7 @@ func (c *FCMClient) getAccessToken(ctx context.Context) (string, error) {
 
 // SendToDevice sends a push notification to a specific device
 func (c *FCMClient) SendToDevice(ctx context.Context, fcmToken string, data map[string]string, notification *Notification) error {
-	log.Printf("📱 Sending FCM push to token: %s...%s", fcmToken[:20], fcmToken[len(fcmToken)-10:])
+	log.Printf("📱 Sending FCM push to token: %s", redactToken(fcmToken))
 
 	accessToken, err := c.getAccessToken(ctx)
 	if err != nil {

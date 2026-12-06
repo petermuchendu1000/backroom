@@ -1170,7 +1170,7 @@ func (h *Hub) handleFcmToken(client *Client, payload interface{}) {
 		return
 	}
 
-	log.Printf("   token: %s...%s", token[:20], token[len(token)-10:])
+	log.Printf("   token: %s", redactToken(token))
 
 	ctx := context.Background()
 	err := h.redis.SetFcmToken(ctx, client.userID, token)

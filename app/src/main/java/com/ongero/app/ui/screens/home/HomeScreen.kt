@@ -581,7 +581,7 @@ fun IncomingPreviewDialog(
                 // A listener who accepts expecting to speak, and then finds a
                 // keyboard, has been misled at the one moment that matters. Say it
                 // in the title, before the Accept button is anywhere near a thumb.
-                text = if (isText) "Someone wants to chat" else "Someone needs to talk",
+                text = preview.mode.incomingTitle,
                 style = MaterialTheme.typography.headlineSmall
             )
         },
