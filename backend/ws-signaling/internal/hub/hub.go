@@ -397,7 +397,7 @@ func (h *Hub) handleCancelShare(client *Client, payload interface{}) {
 
 	// Find and remove all shares by this user from the queue
 	// First, get all shares in queue to find ones belonging to this user
-	shares, err := h.redis.ZRange(ctx, "share_queue", 0, -1).Result()
+	shares, err := h.redis.ZRange(ctx, redisClient.KeyShareQueue, 0, -1).Result()
 	if err != nil {
 		log.Printf("⚠️ Error getting share queue: %v", err)
 		return
@@ -419,7 +419,7 @@ func (h *Hub) handleCancelShare(client *Client, payload interface{}) {
 		// If this share belongs to the requesting user, remove it
 		if share.SharerID == client.userID {
 			// Remove from queue
-			h.redis.ZRem(ctx, "share_queue", shareID)
+			h.redis.ZRem(ctx, redisClient.KeyShareQueue, shareID)
 			// Delete share data
 			h.redis.DeleteShare(ctx, shareID)
 			cancelledCount++
@@ -600,9 +600,14 @@ func (h *Hub) handlePreviewAccept(client *Client, payload interface{}) {
 	callData, _ := json.Marshal(activeCall)
 	h.redis.SetCall(ctx, callID, callData)
 
-	// Also store user->call mapping for easy lookup
-	h.redis.Set(ctx, "user_call:"+share.SharerID, callID, 0)
-	h.redis.Set(ctx, "user_call:"+client.userID, callID, 0)
+	// Also store user->call mapping for easy lookup.
+	//
+	// Through SetUserCall, so the pair carries CallTTL. These two lines used to
+	// hand-build the key and pass expiration 0, which is how user_call: outlived
+	// every call that did not end in a clean hang-up — the exact leak the TTLs were
+	// added to close, left open because only the delete side was converted.
+	h.redis.SetUserCall(ctx, share.SharerID, callID)
+	h.redis.SetUserCall(ctx, client.userID, callID)
 	log.Printf("   ✓ Call stored in Redis")
 
 	log.Printf("═══════════════════════════════════════════════════")
