@@ -50,6 +50,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -133,18 +134,22 @@ fun InCallScreen(
         WebRTCState.FAILED -> CallState.ENDED
     }
 
-    val isWrappingUp = remainingSeconds <= 30
+    // Read from CallManager rather than CallInfo: this is the server's word, set
+    // from matchMade, and both phones were sent the same value. Threading it through
+    // CallInfo would add a second source that could disagree with it.
+    //
+    // Read here, above the clock, because the clock's rules depend on it: a voice call
+    // is limited and a chat is not.
+    val callMode by CallManager.currentCallMode.collectAsState()
+    val isTextCall = callMode == CallMode.TEXT
+    val countsDown = !isTextCall
+
+    val isWrappingUp = CallClock.isWrappingUp(countsDown, remainingSeconds)
     val isConnected = callState == CallState.CONNECTED
 
     // Observe call ID to detect when remote peer ends the call
     val currentCallId by CallManager.currentCallId.collectAsState()
     val currentRole by CallManager.currentRole.collectAsState()
-
-    // Read from CallManager rather than CallInfo: this is the server's word, set
-    // from matchMade, and both phones were sent the same value. Threading it through
-    // CallInfo would add a second source that could disagree with it.
-    val callMode by CallManager.currentCallMode.collectAsState()
-    val isTextCall = callMode == CallMode.TEXT
 
     // Log initial state
     Log.d("InCallScreen", "═══════════════════════════════════════════════════")
@@ -199,28 +204,47 @@ fun InCallScreen(
         }
     }
 
-    // Track if timer is already running to prevent duplicates
-    var timerStarted by remember { mutableStateOf(false) }
+    // One ticker for the whole call, and the only place either clock moves.
+    //
+    // This used to be LaunchedEffect(callState) behind a `timerStarted` latch. Compose
+    // cancels a keyed effect when its key changes, so a single ICE blip
+    // (CONNECTED -> RECONNECTING) killed the coroutine, and the latch then stopped it
+    // ever starting again. After the first reconnect the voice limit silently stopped
+    // applying, and elapsedSeconds froze with it, so the feedback screen was told the
+    // call had been shorter than it was.
+    //
+    // Keyed on Unit, so it outlives every reconnect. The decision itself is in
+    // CallClock, where CallClockTest can run a reconnect past it — a composable is not
+    // reachable from testDebugUnitTest, which is why the old bug was invisible.
+    //
+    // isConnected and countsDown are plain vals computed during composition, so a
+    // long-lived coroutine would close over the values it launched with: those two are
+    // read through rememberUpdatedState. hasHandledCallEnd, elapsedSeconds and
+    // remainingSeconds are snapshot state and already read live, so wrapping them would
+    // add a second indirection that says nothing.
+    val connectedNow by rememberUpdatedState(isConnected)
+    val countsDownNow by rememberUpdatedState(countsDown)
 
-    // Countdown timer - only start once when connected
-    LaunchedEffect(callState) {
-        if (callState == CallState.CONNECTED && !timerStarted) {
-            timerStarted = true
-            Log.d("InCallScreen", "⏱️ Starting call timer - connected!")
-            while (remainingSeconds > 0 && !hasHandledCallEnd) {
-                delay(1000)
-                remainingSeconds--
-                elapsedSeconds++
-                if (elapsedSeconds % 30 == 0) {
-                    Log.d("InCallScreen", "⏱️ Timer update: elapsed=${elapsedSeconds}s, remaining=${remainingSeconds}s")
-                }
-            }
-            // Call ended due to timer - end the call (only if not already ended)
-            if (!hasHandledCallEnd) {
-                Log.d("InCallScreen", "⏱️ Timer expired - ending call")
+    LaunchedEffect(Unit) {
+        while (!hasHandledCallEnd) {
+            delay(1000)
+            if (hasHandledCallEnd) break
+
+            val tick = CallClock.tick(
+                connected = connectedNow,
+                countsDown = countsDownNow,
+                elapsedSeconds = elapsedSeconds,
+                remainingSeconds = remainingSeconds,
+            )
+            elapsedSeconds = tick.elapsedSeconds
+            remainingSeconds = tick.remainingSeconds
+
+            if (tick.expired) {
+                Log.d("InCallScreen", "⏱️ Voice limit reached - ending call")
                 hasHandledCallEnd = true
                 CallManager.endCall()
                 onEndCall(elapsedSeconds)
+                return@LaunchedEffect
             }
         }
     }
@@ -239,8 +263,6 @@ fun InCallScreen(
             QuietCallContent(
                 callInfo = callInfo,
                 callState = callState,
-                remainingSeconds = remainingSeconds,
-                isWrappingUp = isWrappingUp,
                 onEndCall = {
                     CallManager.endCall()
                     onEndCall(elapsedSeconds)

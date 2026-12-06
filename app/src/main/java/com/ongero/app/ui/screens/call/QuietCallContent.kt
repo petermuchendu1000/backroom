@@ -56,15 +56,14 @@ import com.ongero.app.data.network.ChatMessage
  * height and crashes. Beyond that, almost nothing here is shared — there is no voice
  * wave, no mute button and no anonymisation slider, because there is no microphone.
  *
- * The call's lifecycle — the countdown, ending, the emergency exit dialog — stays in
- * InCallScreen and is identical for both modes.
+ * The call's lifecycle — ending, the emergency exit dialog — stays in InCallScreen and
+ * is identical for both modes. The countdown is not: a chat is untimed, so this screen
+ * takes no remaining-seconds and shows no clock. CallClock holds that rule.
  */
 @Composable
 fun QuietCallContent(
     callInfo: CallInfo,
     callState: CallState,
-    remainingSeconds: Int,
-    isWrappingUp: Boolean,
     onEndCall: () -> Unit,
     onEmergencyExit: () -> Unit,
     // The conversation itself arrives as parameters, defaulted to the live
@@ -100,29 +99,22 @@ fun QuietCallContent(
     ) {
         Spacer(modifier = Modifier.height(32.dp))
 
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Column {
-                Text(
-                    text = if (callInfo.isListener) "Caller #${callInfo.participantId}"
-                    else "Listener #${callInfo.participantId}",
-                    style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
-                    color = MaterialTheme.colorScheme.onBackground,
-                )
-                Text(
-                    text = "Quiet Mode · typing only",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            }
-
-            TimerDisplay(
-                remainingSeconds = remainingSeconds,
-                isWrappingUp = isWrappingUp,
-                isConnected = callState == CallState.CONNECTED,
+        // No clock. A chat is untimed, and a 48sp countdown over a conversation someone
+        // is having at 3am was the single loudest thing on the screen.
+        Column {
+            Text(
+                text = if (callInfo.isListener) "Caller #${callInfo.participantId}"
+                else "Listener #${callInfo.participantId}",
+                style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+                color = MaterialTheme.colorScheme.onBackground,
+            )
+            Text(
+                // Same words as the incoming-preview chip, deliberately: this is the
+                // one promise the mode makes, and it should read identically wherever
+                // it appears.
+                text = "Chat · no voice",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
         }
 

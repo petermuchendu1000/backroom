@@ -179,8 +179,6 @@ class QuietModeScreenshotTest {
         QuietCallContent(
             callInfo = callInfo,
             callState = CallState.CONNECTED,
-            remainingSeconds = 9 * 60 + 12,
-            isWrappingUp = false,
             onEndCall = {},
             onEmergencyExit = {},
             messages = transcript,
@@ -194,8 +192,6 @@ class QuietModeScreenshotTest {
         QuietCallContent(
             callInfo = callInfo,
             callState = CallState.CONNECTED,
-            remainingSeconds = 9 * 60 + 12,
-            isWrappingUp = false,
             onEndCall = {},
             onEmergencyExit = {},
             messages = transcript,
@@ -211,8 +207,6 @@ class QuietModeScreenshotTest {
         QuietCallContent(
             callInfo = callInfo,
             callState = CallState.CONNECTED,
-            remainingSeconds = 15 * 60,
-            isWrappingUp = false,
             onEndCall = {},
             onEmergencyExit = {},
             messages = emptyList(),
@@ -226,8 +220,6 @@ class QuietModeScreenshotTest {
         QuietCallContent(
             callInfo = callInfo.copy(isListener = true),
             callState = CallState.CONNECTED,
-            remainingSeconds = 15 * 60,
-            isWrappingUp = false,
             onEndCall = {},
             onEmergencyExit = {},
             messages = emptyList(),
@@ -243,8 +235,6 @@ class QuietModeScreenshotTest {
         QuietCallContent(
             callInfo = callInfo,
             callState = CallState.CONNECTED,
-            remainingSeconds = 15 * 60,
-            isWrappingUp = false,
             onEndCall = {},
             onEmergencyExit = {},
             messages = emptyList(),
@@ -259,8 +249,6 @@ class QuietModeScreenshotTest {
         QuietCallContent(
             callInfo = callInfo,
             callState = CallState.RECONNECTING,
-            remainingSeconds = 4 * 60 + 3,
-            isWrappingUp = false,
             onEndCall = {},
             onEmergencyExit = {},
             messages = transcript + ChatMessage(
@@ -275,18 +263,4 @@ class QuietModeScreenshotTest {
         )
     }
 
-    @Test
-    fun quietCallWrappingUp() = shot("09-quiet-wrapping-up", night = true) {
-        QuietCallContent(
-            callInfo = callInfo,
-            callState = CallState.CONNECTED,
-            remainingSeconds = 54,
-            isWrappingUp = true,
-            onEndCall = {},
-            onEmergencyExit = {},
-            messages = transcript,
-            remoteTyping = false,
-            chatReady = true,
-        )
-    }
 }
