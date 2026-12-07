@@ -125,7 +125,11 @@ Sharer Journey States
   - Optional: “Advice vs Listening” indicator; simple nonverbal reactions.
   - Pseudonymous IDs: “Listener 492” / “Sharer 188” (unique per call).
 - Behavioral Rules:
-  - No recording; no callback; no chat; no profile sharing.
+  - No recording; no profile sharing.
+  - SUPERSEDED, see docs/12_CHAT_ARCHITECTURE.md: "no chat" and "no callback" were
+    true of V1 and are not true now. Quiet Mode (text instead of voice) has shipped,
+    and conversations persist when BOTH people choose to keep one, which is a callback
+    path by another name. Voice is still never recorded.
   - Voice anonymization: Basic morphing mandatory; Heavy mode if enabled (see SIKIA_DEEP_ANALYSIS.md Voice Anonymization).
 - Failure Handling:
   - Drop detection; grace period to reconnect; if not, end session.
@@ -348,10 +352,25 @@ Later (2+)
 ---
 
 9) Explicitly Out of Scope (MVP/V1)
-- Social feeds, follows, profiles, DMs
-- Reconnect with past callers
-- Text chat during calls
-- Video calls
+
+PARTLY SUPERSEDED. This list is V1's scope and three of its four lines have moved.
+The current scope and build order are docs/12_CHAT_ARCHITECTURE.md; the product
+decisions behind them, and what each one costs, are docs/13_CHAT_PRODUCT_DECISIONS.md.
+Left as written rather than deleted, because a reader needs to know these were once
+deliberate exclusions and were reversed on purpose.
+
+- Social feeds, follows, profiles      STILL OUT OF SCOPE.
+- DMs                                  NOW IN SCOPE in substance: a kept conversation
+                                       is a durable one-to-one thread. Still no
+                                       addressing, no discovery, no contact list — you
+                                       can only reach someone you were matched with.
+- Reconnect with past callers          NOW IN SCOPE, on mutual consent only. Either
+                                       person leaving ends it for both.
+- Text chat during calls               SHIPPED as Quiet Mode: text INSTEAD of voice,
+                                       not alongside it. The microphone is never opened
+                                       in a text call.
+- Video calls                          STILL OUT OF SCOPE, and the last stage of the
+                                       chat plan. Nothing is built for it.
 
 ---
 
