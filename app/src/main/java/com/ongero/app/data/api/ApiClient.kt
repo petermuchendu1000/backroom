@@ -80,7 +80,54 @@ class ApiClient(
         bearer,
     )
 
+    /**
+     * DELETE, with the response body discarded.
+     *
+     * Deliberately NOT `delete(path, type)` returning a parsed object. For a deletion
+     * the status line is the truth and the body is decoration: `DELETE /users/me`
+     * answers `{"deleted":true}` today (users.service.ts deleteAccount), but a body
+     * that arrives empty, or as something Gson cannot read, must not turn a deletion
+     * that HAPPENED into a reported failure. Routed through [execute] that is exactly
+     * what would occur — a 200 with an unreadable body becomes [ApiFailure.MALFORMED],
+     * and the caller would tell a person their account may still exist after the
+     * server had already destroyed it.
+     *
+     * So any 2xx is success here, and the body is never looked at.
+     */
+    suspend fun delete(path: String, bearer: String? = null): ApiResult<Unit> =
+        executeDiscardingBody(Request.Builder().url(url(path)).delete(), bearer)
+
     private fun url(path: String) = baseUrl.trimEnd('/') + "/" + path.trimStart('/')
+
+    private suspend fun executeDiscardingBody(
+        builder: Request.Builder,
+        bearer: String?,
+    ): ApiResult<Unit> = withContext(Dispatchers.IO) {
+        if (bearer != null) builder.header("Authorization", "Bearer $bearer")
+        builder.header("Accept", "application/json")
+
+        val request = builder.build()
+        try {
+            http.newCall(request).execute().use { response ->
+                // Still read once, even though the value is dropped: leaving the body
+                // unread holds the connection out of the pool, and `use` closing it is
+                // not the same as draining it.
+                val text = response.body?.string().orEmpty()
+                if (response.isSuccessful) {
+                    ApiResult.Ok(Unit)
+                } else {
+                    ApiResult.Err(
+                        failureFor(response.code),
+                        describe(response.code, text),
+                        response.code,
+                    )
+                }
+            }
+        } catch (e: IOException) {
+            Log.w(TAG, "${request.method} ${request.url.encodedPath} failed: ${e.message}")
+            ApiResult.Err(ApiFailure.NETWORK, "No connection. Check your network and try again.")
+        }
+    }
 
     private suspend fun <T : Any> execute(
         builder: Request.Builder,

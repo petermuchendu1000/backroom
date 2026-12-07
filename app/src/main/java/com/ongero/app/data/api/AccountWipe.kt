@@ -69,7 +69,10 @@ object AccountWipe {
      * refused, and sending it again unchanged will be refused again
      * (ApiClient.kt:24, :132-137).
      */
-    fun wipe(state: DeviceState, execute: (WipeStep) -> StepResult): WipeReport {
+    suspend fun wipe(
+        state: DeviceState,
+        execute: suspend (WipeStep) -> StepResult,
+    ): WipeReport {
         val plan = plan(state)
         val attempted = mutableListOf<WipeStep>()
         val failed = LinkedHashMap<WipeStep, StepResult.Failed>()

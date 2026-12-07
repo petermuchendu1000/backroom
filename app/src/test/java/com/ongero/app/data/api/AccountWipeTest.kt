@@ -1,6 +1,7 @@
 package com.ongero.app.data.api
 
 import com.ongero.app.ui.screens.settings.SettingsCopy
+import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
@@ -117,7 +118,7 @@ class AccountWipeTest {
     // ── the happy path, and what it is allowed to claim ────────────────────────
 
     @Test
-    fun `a wipe that does every step in order reports COMPLETE`() {
+    fun `a wipe that does every step in order reports COMPLETE`() = runTest {
         val done = mutableListOf<WipeStep>()
 
         val report = AccountWipe.wipe(DeviceState(hasPendingTranscriptFile = true)) {
@@ -142,7 +143,7 @@ class AccountWipeTest {
     // ── partial failure: the dangerous cases ───────────────────────────────────
 
     @Test
-    fun `a server call that times out never gets to clear the session`() {
+    fun `a server call that times out never gets to clear the session`() = runTest {
         val done = mutableListOf<WipeStep>()
 
         val report = AccountWipe.wipe(DeviceState()) { step ->
@@ -163,7 +164,7 @@ class AccountWipeTest {
     }
 
     @Test
-    fun `a retryable server failure still deletes the plaintext transcript`() {
+    fun `a retryable server failure still deletes the plaintext transcript`() = runTest {
         // D6: the pending-keep transcript sits in filesDir as plaintext and its 24h
         // bound is a promise. It is local, so no network failure excuses leaving it.
         val done = mutableListOf<WipeStep>()
@@ -181,7 +182,7 @@ class AccountWipeTest {
     }
 
     @Test
-    fun `an INCOMPLETE wipe is never allowed to say the data is gone`() {
+    fun `an INCOMPLETE wipe is never allowed to say the data is gone`() = runTest {
         val report = AccountWipe.wipe(DeviceState()) { step ->
             if (step == WipeStep.DELETE_SERVER_ACCOUNT) {
                 StepResult.Failed(retryable = true, message = "No connection.")
@@ -199,7 +200,7 @@ class AccountWipeTest {
     }
 
     @Test
-    fun `a server that refuses us for good still erases the device, and says so`() {
+    fun `a server that refuses us for good still erases the device, and says so`() = runTest {
         // 401 or 4xx: retrying unchanged will not help (ApiClient.kt:24, :132-137). The
         // person asked for their data off this handset, so the local wipe goes ahead —
         // but the copy may not pretend the server copy went with it.
@@ -278,7 +279,7 @@ class AccountWipeTest {
     }
 
     @Test
-    fun `a session that will not clear is not a complete wipe`() {
+    fun `a session that will not clear is not a complete wipe`() = runTest {
         // SharedPreferences.clear is unlikely to fail, but a wipe whose last step is
         // the credential must not be the one step nobody checks.
         val report = AccountWipe.wipe(DeviceState()) { step ->
@@ -297,7 +298,7 @@ class AccountWipeTest {
     }
 
     @Test
-    fun `a transcript that will not delete is not a complete wipe either`() {
+    fun `a transcript that will not delete is not a complete wipe either`() = runTest {
         val report = AccountWipe.wipe(DeviceState(hasPendingTranscriptFile = true)) { step ->
             if (step == WipeStep.DELETE_PENDING_TRANSCRIPT) {
                 StepResult.Failed(retryable = true, message = "Could not delete the file.")
@@ -310,7 +311,7 @@ class AccountWipeTest {
     }
 
     @Test
-    fun `COMPLETE requires that every planned step actually ran`() {
+    fun `COMPLETE requires that every planned step actually ran`() = runTest {
         // The guard against the whole class of bug where a step is quietly skipped:
         // no outcome of COMPLETE unless attempted == the plan and nothing failed.
         val state = DeviceState(hasPendingTranscriptFile = true)
@@ -364,7 +365,7 @@ class AccountWipeTest {
     }
 
     @Test
-    fun `a wipe with nothing to delete remotely can still be COMPLETE`() {
+    fun `a wipe with nothing to delete remotely can still be COMPLETE`() = runTest {
         val state = DeviceState(hasServerAccount = false, hasAuthToken = false)
         val report = AccountWipe.wipe(state) { StepResult.Ok }
 
@@ -481,7 +482,7 @@ class SettingsCopyTest {
     // DELETE. It said "some of your data is still here" in a state where NOTHING had
     // been deleted, which implies the rest went.
     @Test
-    fun `an incomplete wipe that deleted nothing says nothing was deleted`() {
+    fun `an incomplete wipe that deleted nothing says nothing was deleted`() = runTest {
         val report = AccountWipe.wipe(DeviceState()) {
             StepResult.Failed(retryable = true, message = "no connection")
         }
@@ -494,7 +495,7 @@ class SettingsCopyTest {
     }
 
     @Test
-    fun `an incomplete wipe that did delete something says some is still here`() {
+    fun `an incomplete wipe that did delete something says some is still here`() = runTest {
         // The transcript goes even when the server call fails retryably, so this is
         // the other shape and the two must not read the same.
         val report = AccountWipe.wipe(DeviceState(hasPendingTranscriptFile = true)) { step ->

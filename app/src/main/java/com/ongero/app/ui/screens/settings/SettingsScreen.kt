@@ -45,7 +45,11 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -83,7 +87,7 @@ fun SettingsScreen(
      * [AccountWipe] therefore stops before it destroys anything — which is why the
      * person is told to try again rather than told their data is gone.
      */
-    deleteServerAccount: () -> StepResult = { SERVER_DELETE_UNAVAILABLE },
+    deleteServerAccount: suspend () -> StepResult = { SERVER_DELETE_UNAVAILABLE },
     /** D6's pending-keep plaintext transcript, if this build has written one. */
     pendingTranscript: () -> java.io.File? = { null },
 ) {
@@ -92,6 +96,7 @@ fun SettingsScreen(
     val tipsRemindersEnabled by preferencesManager.tipsRemindersFlow.collectAsState()
     val lastSeenEnabled by preferencesManager.lastSeenFlow.collectAsState()
 
+    val scope = rememberCoroutineScope()
     var showDeleteDialog by remember { mutableStateOf(false) }
     var showExportDialog by remember { mutableStateOf(false) }
 
@@ -257,13 +262,23 @@ fun SettingsScreen(
             onDismiss = { showDeleteDialog = false },
             onDelete = {
                 showDeleteDialog = false
-                val report = runAccountWipe(
-                    preferencesManager = preferencesManager,
-                    tokenStore = SharedPrefsTokenStore(context),
-                    deleteServerAccount = deleteServerAccount,
-                    pendingTranscript = pendingTranscript(),
-                )
-                Toast.makeText(context, SettingsCopy.wipeResult(report), Toast.LENGTH_LONG).show()
+                // Off the main thread, and in a scope tied to this composition. The
+                // wipe is all I/O — one HTTPS request, a file delete and two
+                // SharedPreferences commits — and it used to run inline in this click
+                // handler, which was only survivable because the server step could
+                // not actually reach the network. Now that it can, running it here
+                // would block the UI thread on a request with a 30s timeout.
+                scope.launch {
+                    val report = withContext(Dispatchers.IO) {
+                        runAccountWipe(
+                            preferencesManager = preferencesManager,
+                            tokenStore = SharedPrefsTokenStore(context),
+                            deleteServerAccount = deleteServerAccount,
+                            pendingTranscript = pendingTranscript(),
+                        )
+                    }
+                    Toast.makeText(context, SettingsCopy.wipeResult(report), Toast.LENGTH_LONG).show()
+                }
             }
         )
     }
@@ -276,10 +291,10 @@ fun SettingsScreen(
  * the [Outcome] come out of AccountWipe, which AccountWipeTest exercises on the JVM.
  * This function only performs each step and reports whether it worked.
  */
-private fun runAccountWipe(
+private suspend fun runAccountWipe(
     preferencesManager: PreferencesManager,
     tokenStore: SharedPrefsTokenStore,
-    deleteServerAccount: () -> StepResult,
+    deleteServerAccount: suspend () -> StepResult,
     pendingTranscript: java.io.File?,
 ): WipeReport {
     val state = DeviceState(

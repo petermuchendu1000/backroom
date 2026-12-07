@@ -9,6 +9,10 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.LocalContext
+import com.ongero.app.data.api.ApiClient
+import com.ongero.app.data.api.SessionManager
+import com.ongero.app.data.api.SharedPrefsTokenStore
+import com.ongero.app.data.api.UsersApi
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.navigation.NavHostController
 import androidx.navigation.NavType
@@ -454,6 +458,14 @@ fun OngeroNavGraph(
                 }
                 return@composable
             }
+            // Built here rather than injected: this codebase has no DI container, and
+            // PlusPaymentViewModel.kt:133-136 and CallManager.kt:302 construct the same
+            // pair the same way at their point of use.
+            val settingsContext = LocalContext.current
+            val usersApi = remember(settingsContext) {
+                val api = ApiClient()
+                UsersApi(api, SessionManager(api, SharedPrefsTokenStore(settingsContext)))
+            }
             SettingsScreen(
                 preferencesManager = preferencesManager,
                 onBack = { navController.popBackStack() },
@@ -465,7 +477,14 @@ fun OngeroNavGraph(
                 },
                 onNavigateToSubscription = {
                     navController.navigate(Screen.Subscription.route)
-                }
+                },
+                // Until this line existed, Delete Account could not reach the server at
+                // all: ApiClient had get and post only, so the step reported itself
+                // retryably failed and AccountWipe correctly stopped before destroying
+                // anything local. The default in SettingsScreen is still that refusal,
+                // so a caller that forgets to pass this fails closed rather than
+                // silently wiping the device and leaving the row.
+                deleteServerAccount = { usersApi.deleteAccountStep() }
             )
         }
 
