@@ -1,3 +1,5 @@
+import { execFileSync } from 'child_process';
+import * as path from 'path';
 import { DataSource } from 'typeorm';
 
 /**
@@ -16,67 +18,125 @@ import { DataSource } from 'typeorm';
  * Not collected by jest: the suite pattern is `.*\.spec\.ts$` (package.json).
  */
 
-/** Read a connection setting, honouring POSTGRES_* then PG*, then the default. */
-function setting(postgres: string, pg: string, fallback: string): string {
-  return process.env[postgres] ?? process.env[pg] ?? fallback;
-}
-
-export function describeTarget(): string {
-  return `${setting('POSTGRES_USER', 'PGUSER', 'backroom')}@${setting(
-    'POSTGRES_HOST',
-    'PGHOST',
-    'localhost',
-  )}:${setting('POSTGRES_PORT', 'PGPORT', '5432')}/${setting(
-    'POSTGRES_DB',
-    'PGDATABASE',
-    'backroom',
-  )}`;
-}
+/** Repo root, from this file: test-support → conversations → modules → src → rest-api → backend. */
+const REPO_ROOT = path.resolve(__dirname, '../../../../../..');
 
 /**
- * Connect, and prove the schema is there.
- *
- * The migration check is an assertion, not a branch: a database that is up but
- * unmigrated is the most dangerous state for a spec, because every "row is
- * absent" assertion passes against it.
+ * The same POSTGRES_*-then-PG* resolution src/config/configuration.ts uses, so
+ * one set of variables serves the CI postgres service (F8) and a local unix
+ * socket (PGHOST=/var/run/postgresql PGPORT=5433 PGUSER=postgres).
  */
-export async function openRealDatabase(): Promise<DataSource> {
-  const ds = new DataSource({
+const PG = {
+  host: process.env.POSTGRES_HOST ?? process.env.PGHOST ?? 'localhost',
+  port: parseInt(process.env.POSTGRES_PORT ?? process.env.PGPORT ?? '5432', 10),
+  username: process.env.POSTGRES_USER ?? process.env.PGUSER ?? 'postgres',
+  password: process.env.POSTGRES_PASSWORD ?? process.env.PGPASSWORD ?? '',
+};
+
+/**
+ * ONE DATABASE PER RUN OF THIS FILE.
+ *
+ * Not the shared development database, and not a database some operator was
+ * supposed to migrate first. Two reasons, both measured rather than guessed:
+ * jest runs suites in parallel workers, and another real-Postgres spec in this
+ * same directory truncates tables, so a shared database makes either suite's
+ * counts a race; and a database that is up but UNMIGRATED is the most
+ * dangerous state a spec can meet, because every "the row is absent"
+ * assertion passes against it.
+ */
+const TEST_DB = `conv_stmt_spec_${process.pid}_${Date.now().toString(36)}`;
+
+let admin: DataSource | null = null;
+
+export function describeTarget(): string {
+  return `${PG.username}@${PG.host}:${PG.port}/${TEST_DB}`;
+}
+
+function makeDataSource(database: string): DataSource {
+  return new DataSource({
     type: 'postgres',
-    host: setting('POSTGRES_HOST', 'PGHOST', 'localhost'),
-    port: parseInt(setting('POSTGRES_PORT', 'PGPORT', '5432'), 10),
-    username: setting('POSTGRES_USER', 'PGUSER', 'backroom'),
-    password: setting('POSTGRES_PASSWORD', 'PGPASSWORD', 'backroom_dev_password'),
-    database: setting('POSTGRES_DB', 'PGDATABASE', 'backroom'),
+    host: PG.host,
+    port: PG.port,
+    username: PG.username,
+    password: PG.password,
+    database,
     // The same two settings the app runs with. No entities at all: these specs
     // exercise raw SQL against a schema owned by backend/migrations/*.sql.
     synchronize: false,
     entities: [],
     logging: false,
-    // Two is the minimum the F10 concurrency proof needs: one connection holds
-    // a transaction open while a second blocks on it. A pool of one deadlocks
-    // instead of interleaving, which would look like a timeout rather than a
-    // result.
+    // Six, because the F10 concurrency proof holds one connection's
+    // transaction open while a second blocks on it. A pool of one would
+    // deadlock, and a deadlock reads as a timeout rather than as a result.
     extra: { max: 6 },
   });
+}
 
+/**
+ * Build a database, migrate it with the real runner, and prove the schema
+ * arrived before handing it back.
+ */
+export async function openRealDatabase(): Promise<DataSource> {
+  admin = makeDataSource(process.env.POSTGRES_ADMIN_DB ?? 'postgres');
+  await admin.initialize();
+  await admin.query(`CREATE DATABASE ${TEST_DB}`);
+
+  // deploy/migrate.sh, with its exit code asserted. No `|| true` and no
+  // 2>/dev/null anywhere: execFileSync throws on a non-zero status, and the
+  // catch re-raises with the runner's own output, so a migration failure reads
+  // as a migration failure instead of as a dozen missing tables.
+  try {
+    execFileSync('sh', ['deploy/migrate.sh'], {
+      cwd: REPO_ROOT,
+      env: {
+        ...process.env,
+        MIGRATIONS_DIR: path.join(REPO_ROOT, 'backend/migrations'),
+        PGHOST: PG.host,
+        PGPORT: String(PG.port),
+        PGUSER: PG.username,
+        PGDATABASE: TEST_DB,
+        ...(PG.password ? { PGPASSWORD: PG.password } : {}),
+      },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+  } catch (error) {
+    const e = error as { status?: number; stdout?: Buffer; stderr?: Buffer };
+    throw new Error(
+      `deploy/migrate.sh exited ${e.status} against ${describeTarget()}; the ` +
+        `schema is NOT present, so nothing below would mean anything.\n` +
+        `stdout: ${e.stdout?.toString() ?? ''}\n` +
+        `stderr: ${e.stderr?.toString() ?? ''}`,
+    );
+  }
+
+  const ds = makeDataSource(TEST_DB);
   await ds.initialize();
 
   const [{ present }] = await ds.query(`
     SELECT (to_regclass('public.conversations')        IS NOT NULL
         AND to_regclass('public.conversation_members') IS NOT NULL
-        AND to_regclass('public.conversation_outbox')  IS NOT NULL) AS present
+        AND to_regclass('public.conversation_outbox')  IS NOT NULL
+        AND to_regclass('public.conversation_media')   IS NOT NULL) AS present
   `);
   if (!present) {
     await ds.destroy();
     throw new Error(
-      `the conversations schema is not on ${describeTarget()} — run ` +
-        `MIGRATIONS_DIR=backend/migrations sh deploy/migrate.sh against it ` +
-        `first. These specs do not skip; an unmigrated database makes every ` +
-        `"absent" assertion pass.`,
+      `migrate.sh exited 0 but the conversations schema is not on ` +
+        `${describeTarget()}. These specs do not skip and do not adapt: an ` +
+        `unmigrated database makes every "absent" assertion pass.`,
     );
   }
   return ds;
+}
+
+/** Drop the per-run database. Called from afterAll, after the DataSource closes. */
+export async function dropRealDatabase(): Promise<void> {
+  if (!admin?.isInitialized) {
+    return;
+  }
+  await admin.query(`DROP DATABASE IF EXISTS ${TEST_DB} WITH (FORCE)`);
+  await admin.destroy();
+  admin = null;
 }
 
 /** Fixed ids, so a failure names a row you can go and look at. */

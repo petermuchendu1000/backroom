@@ -178,8 +178,78 @@ jobs:
     defaults:
       run:
         working-directory: backend/rest-api
+    # The conversations specs are real-PostgreSQL specs with NO MOCK AND NO SKIP PATH:
+    # conversations.statements.spec.ts and conversations.sweep.spec.ts each CREATE their
+    # own database, run deploy/migrate.sh into it as a subprocess with its exit code
+    # asserted, and DROP it in afterAll. With no server they do not skip, they FAIL --
+    # measured on this commit, POSTGRES_PORT=1: "Tests: 72 failed, 72 total", 0 passed,
+    # 0 skipped, connect ECONNREFUSED. So this service is not an optimisation; it is
+    # what gives those proofs somewhere to run. Until it existed they had nowhere, and
+    # a suite that cannot run is indistinguishable from one that passes.
+    #
+    # Same image, same env, same health-check options as the `migrations` job above,
+    # deliberately rather than invented: postgres:15-alpine is what docker-compose.yml
+    # runs, and the schema behaviour under test is version-specific.
+    services:
+      postgres:
+        image: postgres:15-alpine
+        env:
+          POSTGRES_USER: ongero
+          POSTGRES_PASSWORD: ci_only_not_a_secret
+          POSTGRES_DB: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U ongero"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    # ONE SET OF VARIABLES SERVES CI AND A DEVELOPER'S MACHINE, so that no spec has to
+    # contain a CI branch. src/config/configuration.ts reads POSTGRES_*, and both
+    # real-DB specs resolve `POSTGRES_x ?? PGx ?? <default>` and then forward
+    # PGHOST/PGPORT/PGUSER/PGPASSWORD to migrate.sh themselves. Setting POSTGRES_* here
+    # therefore reaches both the TypeORM pool and the psql subprocess.
+    #
+    # BOTH PATHS WERE RUN BEFORE THIS WAS WRITTEN, through exactly these variable
+    # names: 225 passed, 0 failed, 12 suites over TCP against a 127.0.0.1 cluster with
+    # md5 password auth as `ongero`, and 225 passed, 0 failed, 12 suites over a unix
+    # socket (POSTGRES_HOST=/var/run/postgresql POSTGRES_PORT=5433
+    # POSTGRES_USER=postgres, no password). node-postgres picks a socket purely on the
+    # host beginning with "/", which is why one variable covers both.
+    #
+    # POSTGRES_PASSWORD is load-bearing, not decoration: the specs forward PGPASSWORD
+    # to migrate.sh only when it is non-empty, and the image requires a password over
+    # TCP, so an empty one makes migrate.sh fail and every spec red.
+    #
+    # POSTGRES_DB is NOT the database the specs use -- each creates its own -- but it is
+    # what configuration.ts would connect to, and `postgres` exists where the default
+    # `backroom` does not.
+    env:
+      POSTGRES_HOST: localhost
+      POSTGRES_PORT: 5432
+      POSTGRES_USER: ongero
+      POSTGRES_PASSWORD: ci_only_not_a_secret
+      POSTGRES_DB: postgres
     steps:
       - uses: actions/checkout@v4
+
+      # Required here for the same reason as in the `migrations` job, and the reason is
+      # stronger: jest itself shells out to `sh deploy/migrate.sh`, which is a psql
+      # script (deploy/migrate.sh:86 onward). MEASURED, not assumed: with every other
+      # executable on PATH and psql alone removed, both real-DB suites go red -- "Tests:
+      # 72 failed, 72 total", 0 passed, each failure reading "deploy/migrate.sh exited
+      # 1". Relying on whatever the runner image happens to ship is what that red run
+      # rules out.
+      #
+      # `sh` and a WHOLE-REPO checkout are the other two requirements: real-db.ts
+      # resolves the repo root six levels up from itself and passes
+      # MIGRATIONS_DIR=<root>/backend/migrations, so a checkout narrowed to
+      # backend/rest-api would leave the migrations unreachable.
+      - name: Install the psql client
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y postgresql-client
+          psql --version
 
       - uses: actions/setup-node@v4
         with:
@@ -201,8 +271,27 @@ jobs:
       # passing one, so jest exiting 1 on "No tests found" is the behaviour we want.
       # Same guard as the Go and Android jobs, for the same reason: `npm test` exits 0
       # for a spec file that has quietly stopped collecting tests, so BUILD SUCCESSFUL
-      # does not prove the suite ran. 127 across 9 suites on this commit, measured by
-      # this same awk line. Raise it in the same commit that adds tests.
+      # does not prove the suite ran. 225 across 12 suites on this commit, measured by
+      # this same awk line on two consecutive clean runs. Raise it in the same commit
+      # that adds tests -- it sat at 127 while the suite grew to 225, which would have
+      # let 98 tests disappear without turning CI red.
+      #
+      # WHAT THIS FLOOR DOES AND DOES NOT CATCH, stated because the number alone
+      # invites the wrong reading: awk reads the TOTAL field, which counts failures
+      # too, so a suite that connects to nothing and fails all 72 real-DB tests still
+      # reports 225 total and still clears the floor. What turns that red is the step's
+      # own exit status -- `npm test` exits 1 and, with pipefail, so does the pipeline,
+      # under the `bash -e` GitHub gives a `run:` block. The floor guards the other
+      # failure, the silent one: a suite that stops COLLECTING and so has nothing to
+      # fail. The two guards are not interchangeable and both are needed.
+      #
+      # Left on jest's default parallel workers rather than --runInBand. MEASURED safe:
+      # 225 passed on three separate runs with the default worker count. That is a
+      # property of these two real-DB specs, though, not of the job -- each provisions
+      # its OWN database (conv_stmt_spec_<pid>_<base36>, conv_sweep_spec_<pid>_<base36>)
+      # and one of them TRUNCATEs the tables it owns. A new real-DB spec that shares a
+      # database with either would make these counts a race, and the right fix then is
+      # --runInBand here, not a retry.
       #
       # pipefail is required: without it `tee` returns 0 and a real failure is swallowed.
       - name: Test
@@ -212,7 +301,7 @@ jobs:
           npm test 2>&1 | tee "$log"
           total=$(awk '/^Tests:/ {for (i = 1; i <= NF; i++) if ($i == "total") print $(i-1)}' "$log" | tail -1)
           echo "Jest: ${total:-0} test(s) total"
-          test "${total:-0}" -ge 127
+          test "${total:-0}" -ge 225
 
   android:
     name: app (Android unit tests)
