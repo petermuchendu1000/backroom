@@ -368,9 +368,34 @@ object SettingsCopy {
      * survives both accounts. While that is true, "permanently delete all your data"
      * is not, and this dialog is the last thing a person reads before deciding.
      */
+    /**
+     * "One thing stays" was false, and measurably so.
+     *
+     * Three kinds of row outlive a deletion, not one. 005_delete_account_fks.sql
+     * repoints calls.sharer_id/listener_id to a tombstone user and nulls
+     * feedbacks.by_user_id and audit_logs.user_id — all ON DELETE SET DEFAULT or
+     * SET NULL, none of them CASCADE — and 006 nulls calls.share_id so the call row
+     * survives the share going with its owner. Measured on PostgreSQL 15.20:
+     * deleting a user who had a call, a feedback and an audit entry leaves all three
+     * rows present, with the leaver anonymised. deploy/test-migrations.sh case 9b
+     * asserts each of those survivals by name.
+     *
+     * That is deliberate — D9 keeps a call row because it names TWO people, and
+     * destroying it would erase the other person's history as a side effect of your
+     * deletion. But a dialog that enumerates what goes and then says "one thing
+     * stays" is counting wrong, and this is the last thing a person reads before an
+     * irreversible choice.
+     *
+     * Audit logs are not named here on purpose: they record moderation actions, not
+     * the person's own activity, and naming them invites a reading ("you keep logs
+     * of me") that overstates what is in them. The privacy page enumerates them;
+     * this dialog names what the person would recognise as theirs.
+     */
     const val DELETE_ACCOUNT_BODY = "This deletes your account, your preferences, your blocked list and your " +
         "subscription status. It cannot be undone.\n\n" +
-        "One thing stays: if someone has reported you, the evidence from that report is kept for 90 days. " +
+        "Two things stay. Records of your calls and any feedback you left remain, with nothing linking " +
+        "them to you — a call is shared with someone else, and erasing your side would erase theirs. " +
+        "And if someone has reported you, that report's evidence is kept for 90 days. " +
         "Deleting your account does not remove it."
 
     const val DELETE_ACCOUNT_CONFIRM = "Delete Account"

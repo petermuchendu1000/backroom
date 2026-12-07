@@ -405,6 +405,43 @@ class SettingsCopyTest {
     }
 
     @Test
+    fun `the delete dialog admits that calls and feedback outlive the account too`() {
+        val text = SettingsCopy.DELETE_ACCOUNT_BODY.lowercase()
+
+        // The report was not the only survivor, and for a whole commit this dialog
+        // said it was: "One thing stays: if someone has reported you...".
+        //
+        // MEASURED on PostgreSQL 15.20, deleting a user who had a call, a feedback
+        // and an audit entry — all three rows are still there afterwards, with the
+        // leaver anonymised. 005_delete_account_fks.sql gives calls.sharer_id and
+        // calls.listener_id ON DELETE SET DEFAULT onto a tombstone user, and
+        // feedbacks.by_user_id ON DELETE SET NULL; 006 nulls calls.share_id so the
+        // call survives the share cascading away with its owner. Not one of those
+        // foreign keys cascades the row itself. deploy/test-migrations.sh case 9b
+        // asserts each survival by name, so the schema side is already guarded —
+        // this is the sentence that has to agree with it.
+        //
+        // Asserted as "the dialog names both survivors", not as an exact phrase: the
+        // wording is allowed to change, the admission is not.
+        assertTrue(
+            "the dialog does not admit that call records survive: $text",
+            text.contains("call"),
+        )
+        assertTrue(
+            "the dialog does not admit that feedback survives: $text",
+            text.contains("feedback"),
+        )
+
+        // And the count has to be right. "One thing stays" in front of three
+        // survivors is the exact defect this test exists for, so a dialog that
+        // reverts to the singular fails here even if it still names the report.
+        assertTrue(
+            "the dialog still says only one thing survives: $text",
+            !text.contains("one thing stays"),
+        )
+    }
+
+    @Test
     fun `the delete dialog does not promise that everything goes`() {
         val text = SettingsCopy.DELETE_ACCOUNT_BODY.lowercase()
 
