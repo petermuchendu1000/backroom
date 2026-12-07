@@ -145,7 +145,13 @@ fun QuietCallContent(
             LazyColumn(
                 state = listState,
                 modifier = Modifier.fillMaxSize(),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
+                // Bottom-aligned, which only shows when the conversation is shorter
+                // than the screen. Left on the default Top, the first few lines of a
+                // conversation sat against the header with a third of a screen of
+                // empty space between them and the composer — the opposite of every
+                // chat interface anyone has used, and worst exactly at the opening,
+                // where the screen already risks reading as nothing happening.
+                verticalArrangement = Arrangement.spacedBy(8.dp, Alignment.Bottom),
             ) {
                 items(messages, key = { it.id }) { message ->
                     MessageBubble(message, onRetry = { onRetry(message) })
@@ -161,7 +167,9 @@ fun QuietCallContent(
             text = if (remoteTyping) "typing…" else " ",
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
-            modifier = Modifier.padding(start = 4.dp, bottom = 4.dp),
+            // Top padding because the transcript is bottom-aligned: without it the
+            // last bubble and this line touch.
+            modifier = Modifier.padding(start = 4.dp, top = 6.dp, bottom = 4.dp),
         )
 
         Row(
