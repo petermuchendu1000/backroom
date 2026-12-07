@@ -14,6 +14,7 @@ import { SharesModule } from './modules/shares/shares.module';
 import { CallsModule } from './modules/calls/calls.module';
 import { FeedbackModule } from './modules/feedback/feedback.module';
 import { ReportsModule } from './modules/reports/reports.module';
+import { ConversationsModule } from './modules/conversations/conversations.module';
 import { SubscriptionsModule } from './modules/subscriptions/subscriptions.module';
 import { PaymentsModule } from './modules/payments/payments.module';
 import { NotificationsModule } from './modules/notifications/notifications.module';
@@ -44,6 +45,7 @@ import { HealthModule } from './modules/health/health.module';
     CallsModule,
     FeedbackModule,
     ReportsModule,
+    ConversationsModule,
     SubscriptionsModule,
     PaymentsModule,
     NotificationsModule,
