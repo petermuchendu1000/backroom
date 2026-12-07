@@ -274,11 +274,35 @@ jobs:
       # passing one, so jest exiting 1 on "No tests found" is the behaviour we want.
       # Same guard as the Go and Android jobs, for the same reason: `npm test` exits 0
       # for a spec file that has quietly stopped collecting tests, so BUILD SUCCESSFUL
-      # does not prove the suite ran. 363 across 17 suites on this commit, measured by
+      # does not prove the suite ran. 377 across 18 suites on this commit, measured by
       # this same awk line against a unix-socket PostgreSQL 15.20 after the
       # integration pass. Raise it in the same commit that adds tests -- it sat at 127
       # while the suite grew to 225, which would have let 98 tests disappear without
       # turning CI red.
+      #
+      # 377 = 363 + the 14 the INTEGRATION pass added, every one measured RED against a
+      # deliberately broken implementation before it was counted here (the reds are in
+      # media.hardening.spec.ts's own comments):
+      #   +10 media.hardening.spec.ts (a new 18th suite) -- the declared-Content-Type
+      #                               hang, the verdict-less 4xx, the stalled upload,
+      #                               the directory a non-member refusal used to
+      #                               create, the two smuggling channels through the
+      #                               sanitiser, the no-pixel JPEG, the tombstone
+      #                               serve, and a CONTROL that a correct upload is 201
+      #   +1  media.routes.spec.ts    -- the live express stack holds only the parsers
+      #                               the refusal list knows about
+      #   +1  reports.routes.spec.ts  -- a tokenless POST is 401 from the REAL guard,
+      #                               not 404 (every other HTTP test in that file
+      #                               overrides the guard, so nothing there could fail
+      #                               if it stopped rejecting)
+      #   +1  reports.evidence.spec.ts -- a file whose RECORDED byte_size understates
+      #                               it is refused AFTER the read, which is the only
+      #                               way to reach the post-read half of the copy cap
+      #   +1  conversations.statements.spec.ts -- media PAST its purge_at but not yet
+      #                               swept is refused bad_media (red: 'accepted',
+      #                               i.e. a Sent bubble over bytes the next sweep
+      #                               run deletes, and a permanent 404 for the
+      #                               recipient)
       #
       # 235 = 225 + the 10 the integration pass added, every one of them a test that
       # was MEASURED to go red against a deliberately broken implementation before it
@@ -319,7 +343,7 @@ jobs:
           npm test 2>&1 | tee "$log"
           total=$(awk '/^Tests:/ {for (i = 1; i <= NF; i++) if ($i == "total") print $(i-1)}' "$log" | tail -1)
           echo "Jest: ${total:-0} test(s) total"
-          test "${total:-0}" -ge 363
+          test "${total:-0}" -ge 377
 
   android:
     name: app (Android unit tests)
@@ -379,7 +403,7 @@ jobs:
       # count at the default log level, so "BUILD SUCCESSFUL" above does not prove
       # the suite ran. This asserts on the JUnit report Gradle writes and surfaces
       # the counts in the log. The floor is the current suite size, measured by this
-      # same script: 198 across 26 suites on this commit, of which 21 are AccountWipe,
+      # same script: 201 across 27 suites on this commit, of which 21 are AccountWipe,
       # 20 are CallClock (10 of them the outage rule that bounds a vanished peer),
       # 15 are ConversationsApi (the send-verdict wire), 11 are ChatCodec,
       # 12 are CallEscalation (consent before any microphone opens), 11 are
@@ -398,7 +422,7 @@ jobs:
       # is not hypothetical — it happened on this branch, and an unresolvable import
       # in one excluded file made all 110 tests unrunnable.
       - name: Assert the unit tests actually ran
-        run: python3 .github/scripts/assert_junit_results.py app/build/test-results/testDebugUnitTest 198
+        run: python3 .github/scripts/assert_junit_results.py app/build/test-results/testDebugUnitTest 201
 
       # The release-build guard, which nothing exercised until now.
       #
