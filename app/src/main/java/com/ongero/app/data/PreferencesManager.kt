@@ -81,6 +81,25 @@ class PreferencesManager(context: Context) {
 
 
     /**
+     * Last seen participation. Default TRUE, matching the server's column default
+     * (`users.last_seen_enabled BOOLEAN NOT NULL DEFAULT TRUE`).
+     *
+     * RECIPROCAL, by owner decision D4: the same flag gates both directions, so
+     * turning it off also stops this person seeing anyone else's last seen. The copy
+     * that says so is SettingsCopy.LAST_SEEN_SUBTITLE; the flag itself cannot enforce
+     * the reciprocity, because the gating happens in the server's query.
+     */
+    var lastSeenEnabled: Boolean
+        get() = prefs.getBoolean(KEY_LAST_SEEN_ENABLED, true)
+        set(value) {
+            prefs.edit().putBoolean(KEY_LAST_SEEN_ENABLED, value).apply()
+            _lastSeenFlow.value = value
+        }
+
+    private val _lastSeenFlow = MutableStateFlow(prefs.getBoolean(KEY_LAST_SEEN_ENABLED, true))
+    val lastSeenFlow: StateFlow<Boolean> = _lastSeenFlow.asStateFlow()
+
+    /**
      * List of blocked user IDs
      */
     var blockedUsers: Set<String>
@@ -184,10 +203,22 @@ class PreferencesManager(context: Context) {
 
     /**
      * Clear all preferences (useful for testing or account deletion)
+     *
+     * `commit()` and not `apply()`: this runs as a step of Delete Account, which then
+     * tells the person their data is gone. apply() returns before the write reaches
+     * disk, so a process death in that window would leave it there after they were
+     * told otherwise. This also clears `anonymous_user_id`, which
+     * SharedPrefsTokenStore.legacyId() would otherwise adopt as the device id and
+     * authenticate back into the deleted account — see AccountWipe.plan.
+     *
+     * Returns commit()'s own verdict. That return value is the ONLY thing commit()
+     * offers over apply(), and discarding it made the choice of commit() pointless:
+     * the caller reported Outcome.COMPLETE and told the person their data was gone
+     * whatever happened to the write. A failed commit here leaves
+     * `anonymous_user_id` on disk, which is the resurrection key this whole ordering
+     * exists to destroy.
      */
-    fun clear() {
-        prefs.edit().clear().apply()
-    }
+    fun clear(): Boolean = prefs.edit().clear().commit()
 
     /**
      * Export user data as a map (for data export feature)
@@ -217,6 +248,7 @@ class PreferencesManager(context: Context) {
         private const val KEY_MAX_DURATION = "max_duration"
         private const val KEY_VOICE_ANONYMIZATION = "voice_anonymization"
         private const val KEY_BLOCKED_USERS = "blocked_users"
+        private const val KEY_LAST_SEEN_ENABLED = "last_seen_enabled"
         private const val KEY_NOTIF_PREVIEWS = "notif_incoming_previews"
         private const val KEY_NOTIF_TIPS = "notif_tips_reminders"
         private const val KEY_SUBSCRIPTION_TIER = "subscription_tier"

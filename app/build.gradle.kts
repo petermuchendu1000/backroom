@@ -51,6 +51,48 @@ if (releaseKeystore == null &&
     )
 }
 
+// ─────────────────────────────────────────────────────────────────────────────
+// Redesign UI: debug-only, enforced
+// ─────────────────────────────────────────────────────────────────────────────
+// The redesign (app/src/main/java/com/ongero/app/ui/redesign) is not finished.
+// OngeroNavGraph.kt is the only file outside that package that imports it, and all 14 of
+// its entry points are `if (BuildConfig.REDESIGN_UI) {` — so this flag is a complete gate
+// on whether the redesign can be reached. Before this guard,
+// `assembleRelease -PredesignUi=true` built green and put REDESIGN_UI = true into the
+// release BuildConfig, so the unfinished flow was one command-line flag away from a
+// shipped APK.
+//
+// SCOPE: this makes the redesign UNREACHABLE in release, not ABSENT. Its classes are in
+// src/main, so they are still compiled into the release output. Removing them would need
+// a source-set exclusion plus an edit to OngeroNavGraph.kt, which imports them
+// unconditionally; that is a larger change than this guard.
+//
+// Two mechanisms, because they fail differently:
+//   1. `release` re-declares the buildConfigField as a literal false, which overrides
+//      the defaultConfig value. No release BuildConfig can carry true whatever property
+//      is set, however the release variant is reached.
+//   2. That override on its own is silent — a release asked for with -PredesignUi=true
+//      would succeed and just not contain the redesign. So a check task hung off
+//      `preReleaseBuild` fails the build instead. It is wired into the task graph rather
+//      than reading gradle.startParameter.taskNames, so it also catches a release
+//      variant reached indirectly (`gradlew build`), which a task-name match misses.
+val redesignUiRequested = project.findProperty("redesignUi")?.toString()?.toBoolean() ?: false
+
+val assertRedesignUiOffInRelease = tasks.register("assertRedesignUiOffInRelease") {
+    group = "verification"
+    description = "Fails a release build that asks for the unfinished redesign UI."
+    doLast {
+        if (redesignUiRequested) {
+            throw GradleException(
+                "-PredesignUi=true is a DEBUG-ONLY flag and a release variant is being " +
+                    "built. The redesign UI under ui/redesign is unfinished and must not " +
+                    "ship. Use `installDebug -PredesignUi=true` to see it; drop the flag " +
+                    "to build a release.",
+            )
+        }
+    }
+}
+
 android {
     namespace = "com.ongero.app"
     compileSdk {
@@ -69,10 +111,14 @@ android {
         // Redesigned UI, off by default. The nav graph keeps the same routes either way,
         // so only the composable behind a route changes. Build the new flow with:
         //     ./gradlew installDebug -PredesignUi=true
+        //
+        // DEBUG ONLY. The redesign is unfinished and must not reach a release build; the
+        // `release` build type below pins this field to false and a release build asked
+        // for with -PredesignUi=true fails outright. See `redesignUiRequested`.
         buildConfigField(
             "boolean",
             "REDESIGN_UI",
-            (project.findProperty("redesignUi")?.toString()?.toBoolean() ?: false).toString(),
+            redesignUiRequested.toString(),
         )
 
         // Point a DEBUG build at the production backend:
@@ -116,6 +162,10 @@ android {
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
             )
+            // Mechanism 1 above. A build-type field overrides the defaultConfig one of
+            // the same name, so this is the value the release BuildConfig gets — not
+            // whatever -PredesignUi said. Debug is unaffected.
+            buildConfigField("boolean", "REDESIGN_UI", "false")
         }
     }
     compileOptions {
@@ -155,6 +205,13 @@ android {
             useLegacyPackaging = false
         }
     }
+}
+
+// Mechanism 2 above. preReleaseBuild is an ancestor of every release-variant task, so
+// this runs whether the release came from assembleRelease, compileReleaseKotlin or
+// `build`. The check task declares no outputs, so it is never skipped as up-to-date.
+tasks.matching { it.name == "preReleaseBuild" }.configureEach {
+    dependsOn(assertRedesignUiOffInRelease)
 }
 
 // The screenshot tests render every redesigned screen to a PNG. They are an authoring

@@ -23,6 +23,7 @@ import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.GraphicEq
 import androidx.compose.material.icons.filled.Notifications
+import androidx.compose.material.icons.filled.Schedule
 import androidx.compose.material.icons.filled.Star
 import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material3.AlertDialog
@@ -55,6 +56,13 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
 import com.ongero.app.data.PreferencesManager
+import com.ongero.app.data.api.AccountWipe
+import com.ongero.app.data.api.DeviceState
+import com.ongero.app.data.api.Outcome
+import com.ongero.app.data.api.SharedPrefsTokenStore
+import com.ongero.app.data.api.StepResult
+import com.ongero.app.data.api.WipeReport
+import com.ongero.app.data.api.WipeStep
 import com.ongero.app.ui.theme.OngeroTheme
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -64,11 +72,25 @@ fun SettingsScreen(
     onBack: () -> Unit = {},
     onNavigateToBoundaries: () -> Unit = {},
     onNavigateToBlockedUsers: () -> Unit = {},
-    onNavigateToSubscription: () -> Unit = {}
+    onNavigateToSubscription: () -> Unit = {},
+    /**
+     * Delete the server's account row, with the bearer this device still holds.
+     *
+     * Supplied by the host because this screen has no API client, and because the
+     * default cannot do it: ApiClient has `get` and `post` only
+     * (ApiClient.kt:66-81), and `DELETE /users/me` needs a DELETE. Until something
+     * passes a real one, the step reports itself as retryably failed and
+     * [AccountWipe] therefore stops before it destroys anything — which is why the
+     * person is told to try again rather than told their data is gone.
+     */
+    deleteServerAccount: () -> StepResult = { SERVER_DELETE_UNAVAILABLE },
+    /** D6's pending-keep plaintext transcript, if this build has written one. */
+    pendingTranscript: () -> java.io.File? = { null },
 ) {
     val context = LocalContext.current
     val incomingPreviewsEnabled by preferencesManager.incomingPreviewsFlow.collectAsState()
     val tipsRemindersEnabled by preferencesManager.tipsRemindersFlow.collectAsState()
+    val lastSeenEnabled by preferencesManager.lastSeenFlow.collectAsState()
 
     var showDeleteDialog by remember { mutableStateOf(false) }
     var showExportDialog by remember { mutableStateOf(false) }
@@ -120,6 +142,13 @@ fun SettingsScreen(
                 title = "Blocked Users",
                 subtitle = "${preferencesManager.blockedUsers.size} blocked",
                 onClick = onNavigateToBlockedUsers
+            )
+            SettingsToggleItem(
+                icon = Icons.Filled.Schedule,
+                title = SettingsCopy.LAST_SEEN_TITLE,
+                subtitle = SettingsCopy.LAST_SEEN_SUBTITLE,
+                isChecked = lastSeenEnabled,
+                onCheckedChange = { enabled -> preferencesManager.lastSeenEnabled = enabled }
             )
 
             Spacer(modifier = Modifier.height(24.dp))
@@ -191,7 +220,8 @@ fun SettingsScreen(
             SettingsItem(
                 icon = Icons.Filled.Delete,
                 title = "Delete Account",
-                subtitle = "Permanently delete all data",
+                // Not "all data": a report made about you outlives the account (D7).
+                subtitle = "Delete your account and your data",
                 onClick = { showDeleteDialog = true },
                 isDestructive = true
             )
@@ -227,10 +257,148 @@ fun SettingsScreen(
             onDismiss = { showDeleteDialog = false },
             onDelete = {
                 showDeleteDialog = false
-                preferencesManager.clear()
-                Toast.makeText(context, "Account deleted. All data has been removed.", Toast.LENGTH_LONG).show()
+                val report = runAccountWipe(
+                    preferencesManager = preferencesManager,
+                    tokenStore = SharedPrefsTokenStore(context),
+                    deleteServerAccount = deleteServerAccount,
+                    pendingTranscript = pendingTranscript(),
+                )
+                Toast.makeText(context, SettingsCopy.wipeResult(report), Toast.LENGTH_LONG).show()
             }
         )
+    }
+}
+
+/**
+ * The doing, as a thin shell over [AccountWipe]'s decision.
+ *
+ * Nothing here chooses an order or decides what the person is told: the step list and
+ * the [Outcome] come out of AccountWipe, which AccountWipeTest exercises on the JVM.
+ * This function only performs each step and reports whether it worked.
+ */
+private fun runAccountWipe(
+    preferencesManager: PreferencesManager,
+    tokenStore: SharedPrefsTokenStore,
+    deleteServerAccount: () -> StepResult,
+    pendingTranscript: java.io.File?,
+): WipeReport {
+    val state = DeviceState(
+        hasServerAccount = tokenStore.serverUserId != null,
+        hasAuthToken = tokenStore.accessToken != null,
+        hasPendingTranscriptFile = pendingTranscript?.exists() == true,
+    )
+
+    return AccountWipe.wipe(state) { step ->
+        when (step) {
+            WipeStep.DELETE_SERVER_ACCOUNT -> deleteServerAccount()
+
+            WipeStep.DELETE_PENDING_TRANSCRIPT -> {
+                // delete() is false for a file that is already gone, which is success
+                // here, so the test is existence afterwards rather than the return.
+                pendingTranscript?.delete()
+                if (pendingTranscript?.exists() == true) {
+                    StepResult.Failed(retryable = true, message = "Could not delete the saved transcript.")
+                } else {
+                    StepResult.Ok
+                }
+            }
+
+            // This step used to return Ok unconditionally while CLEAR_SESSION below
+            // was verified — and this is the step that destroys `anonymous_user_id`,
+            // the key SharedPrefsTokenStore.legacyId() (SessionManager.kt:61-63)
+            // would otherwise adopt to authenticate straight back into the deleted
+            // account. So the one step nobody checked was the one guarding the
+            // resurrection path. Now commit()'s verdict is read, and the key's
+            // absence is confirmed independently of it.
+            WipeStep.CLEAR_APP_PREFERENCES -> {
+                val committed = preferencesManager.clear()
+                if (!committed || preferencesManager.anonymousUserId != null) {
+                    StepResult.Failed(
+                        retryable = true,
+                        message = "Could not clear this phone's saved settings.",
+                    )
+                } else {
+                    StepResult.Ok
+                }
+            }
+
+            WipeStep.CLEAR_SESSION -> {
+                val committed = tokenStore.clear()
+                if (!committed || tokenStore.accessToken != null) {
+                    StepResult.Failed(retryable = true, message = "Could not clear the session.")
+                } else {
+                    StepResult.Ok
+                }
+            }
+        }
+    }
+}
+
+private val SERVER_DELETE_UNAVAILABLE = StepResult.Failed(
+    retryable = true,
+    message = "This build cannot reach the server to delete the account.",
+)
+
+// ═══════════════════════════════════════════════════════════════
+// COPY
+//
+// Here, as plain strings, rather than inside the composables, because
+// the words are the product and belong under test as words — not because
+// Robolectric is unavailable (build.gradle.kts:223-225 excludes the screenshot
+// package, not Robolectric). So a
+// sentence written inside a @Composable is a sentence no test in this project can
+// read. These three are the ones that make a promise, and SettingsCopyTest holds
+// each of them to what the owner actually decided.
+// ═══════════════════════════════════════════════════════════════
+
+object SettingsCopy {
+
+    const val LAST_SEEN_TITLE = "Last Seen"
+
+    /**
+     * Owner decision D4: `users.last_seen_enabled` gates both directions — a query by
+     * a user whose flag is false returns nobody else's last seen either. A subtitle
+     * that only mentions hiding yours describes half the switch, and the person finds
+     * out about the other half by noticing something has gone missing.
+     */
+    const val LAST_SEEN_SUBTITLE = "Show when you were last online. Turn it off and you stop seeing everyone else's too."
+
+    /**
+     * Owner decision D7: `report_evidence` keeps a 90-day pairing envelope that
+     * survives both accounts. While that is true, "permanently delete all your data"
+     * is not, and this dialog is the last thing a person reads before deciding.
+     */
+    const val DELETE_ACCOUNT_BODY = "This deletes your account, your preferences, your blocked list and your " +
+        "subscription status. It cannot be undone.\n\n" +
+        "One thing stays: if someone has reported you, the evidence from that report is kept for 90 days. " +
+        "Deleting your account does not remove it."
+
+    const val DELETE_ACCOUNT_CONFIRM = "Delete Account"
+
+    /**
+     * What the person is told afterwards. Only [Outcome.COMPLETE] is allowed to
+     * describe anything as removed.
+     */
+    fun wipeResult(report: WipeReport): String = when (report.outcome) {
+        Outcome.COMPLETE ->
+            "Account deleted. Your data has been removed from this phone and from our servers."
+
+        Outcome.LOCAL_ONLY ->
+            "Deleted from this phone. The server would not accept the request, so your account there " +
+                "may still exist. Contact us and we will remove it."
+
+        // "some of your data is still here" was wrong in the state the shipped app
+        // actually reaches. The server step runs first, and until ApiClient can issue
+        // the DELETE it always fails retryably, so the wipe stops with ZERO steps
+        // succeeded — and "some" implies the rest went. It had not. So this branches
+        // on what actually succeeded rather than asserting one of the two shapes.
+        Outcome.INCOMPLETE ->
+            if (report.succeeded.isEmpty()) {
+                "That did not finish, and nothing was deleted. Try again when you have a connection."
+            } else {
+                "That did not finish, and some of your data is still here. " +
+                    "Try again when you have a connection."
+            }
     }
 }
 
@@ -391,7 +559,7 @@ private fun DeleteAccountDialog(
         },
         text = {
             Text(
-                text = "This will permanently delete all your data, including:\n\n• Preferences and settings\n• Blocked users list\n• Subscription status\n\nThis action cannot be undone.",
+                text = SettingsCopy.DELETE_ACCOUNT_BODY,
                 style = MaterialTheme.typography.bodyMedium
             )
         },
@@ -400,7 +568,7 @@ private fun DeleteAccountDialog(
                 onClick = onDelete,
                 shape = RoundedCornerShape(12.dp),
                 colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error)
-            ) { Text("Delete Everything") }
+            ) { Text(SettingsCopy.DELETE_ACCOUNT_CONFIRM) }
         },
         dismissButton = {
             OutlinedButton(onClick = onDismiss, shape = RoundedCornerShape(12.dp)) { Text("Cancel") }

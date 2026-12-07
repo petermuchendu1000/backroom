@@ -72,7 +72,7 @@ jobs:
       # would have let 60 tests disappear without turning CI red. Raise it in the
       # same commit that adds tests.
       #
-      # 107 = the count on this commit, measured by this same awk line.
+      # 115 = the count on this commit, measured by this same awk line.
       #
       # pipefail is required: without it `tee` returns 0 and a genuine test failure
       # is swallowed.
@@ -84,7 +84,7 @@ jobs:
           executed=$(awk '/--- (PASS|FAIL):/ {n++} END {print n+0}' "$log")
           skipped=$(awk '/--- SKIP:/ {n++} END {print n+0}' "$log")
           echo "Go: $executed test(s)/subtest(s) executed, $skipped skipped"
-          test "$executed" -ge 107
+          test "$executed" -ge 115
           test "$skipped" -eq 0
 
   # Redis is where blocked_users:* and report:* live, and they are the only keys
@@ -154,8 +154,23 @@ jobs:
           sudo apt-get install -y postgresql-client
           psql --version
 
+      # A floor, for the same reason the Go, rest-api and Android jobs carry one:
+      # test-migrations.sh exits non-zero on any FAIL, but it exits 0 for a suite that
+      # has quietly stopped running checks, so a green tick does not prove the suite
+      # ran. 81 PASS lines on this commit, counted by this same grep. Raise it in the
+      # same commit that adds checks.
+      #
+      # pipefail is required: without it `tee` returns 0 and a real failure is
+      # swallowed. The ANSI colour codes are stripped first, because the PASS marker
+      # is wrapped in them.
       - name: Test the migration runner
-        run: sh deploy/test-migrations.sh
+        run: |
+          set -o pipefail
+          log="$RUNNER_TEMP/migrations.log"
+          sh deploy/test-migrations.sh 2>&1 | tee "$log"
+          passed=$(sed -e 's/\x1b\[[0-9;]*m//g' "$log" | grep -c '^  PASS')
+          echo "migrations: $passed check(s) passed"
+          test "$passed" -ge 81
 
   rest-api:
     name: rest-api (NestJS)
@@ -186,7 +201,7 @@ jobs:
       # passing one, so jest exiting 1 on "No tests found" is the behaviour we want.
       # Same guard as the Go and Android jobs, for the same reason: `npm test` exits 0
       # for a spec file that has quietly stopped collecting tests, so BUILD SUCCESSFUL
-      # does not prove the suite ran. 121 across 9 suites on this commit, measured by
+      # does not prove the suite ran. 127 across 9 suites on this commit, measured by
       # this same awk line. Raise it in the same commit that adds tests.
       #
       # pipefail is required: without it `tee` returns 0 and a real failure is swallowed.
@@ -197,7 +212,7 @@ jobs:
           npm test 2>&1 | tee "$log"
           total=$(awk '/^Tests:/ {for (i = 1; i <= NF; i++) if ($i == "total") print $(i-1)}' "$log" | tail -1)
           echo "Jest: ${total:-0} test(s) total"
-          test "${total:-0}" -ge 121
+          test "${total:-0}" -ge 127
 
   android:
     name: app (Android unit tests)
@@ -257,16 +272,40 @@ jobs:
       # count at the default log level, so "BUILD SUCCESSFUL" above does not prove
       # the suite ran. This asserts on the JUnit report Gradle writes and surfaces
       # the counts in the log. The floor is the current suite size, measured by this
-      # same script: 88 across 14 suites on this commit, of which 20 are CallClock
-      # (10 of them the outage rule that bounds a vanished peer), 11 are ChatCodec and
-      # 5 are the chat retry guard. Raise it in the same commit
-      # that adds tests — it had drifted 11 behind, which is 11 tests that could have
-      # been deleted without CI noticing.
+      # same script: 117 across 17 suites on this commit, of which 21 are AccountWipe,
+      # 20 are CallClock (10 of them the outage rule that bounds a vanished peer),
+      # 11 are ChatCodec, 5 are SettingsCopy, 5 are the chat retry guard and 3 are
+      # AccountWipeStorage. Raise it in the same commit that adds tests — it had
+      # drifted 11 behind once already, which is 11 tests that could have been
+      # deleted without CI noticing.
       #
       # The count excludes app/src/test/.../screenshot/**, which build.gradle.kts
-      # filters out of every Test task, so deleting a screenshot case does not move it.
+      # filters out of every Test RUN. Note "run", not "build": that package is still
+      # COMPILED, so a screenshot test that does not compile takes the whole job down
+      # before a single test executes and before this assertion is ever reached. That
+      # is not hypothetical — it happened on this branch, and an unresolvable import
+      # in one excluded file made all 110 tests unrunnable.
       - name: Assert the unit tests actually ran
-        run: python3 .github/scripts/assert_junit_results.py app/build/test-results/testDebugUnitTest 88
+        run: python3 .github/scripts/assert_junit_results.py app/build/test-results/testDebugUnitTest 117
+
+      # The release-build guard, which nothing exercised until now.
+      #
+      # The unfinished redesign under app/src/main/.../ui/redesign is reachable only
+      # through BuildConfig.REDESIGN_UI, and `-PredesignUi=true` used to set that
+      # field in defaultConfig — which applies to every build type, so a release
+      # BuildConfig would carry REDESIGN_UI = true from a green build. Two mechanisms
+      # now stop that: the release buildConfigField pins it to false, and
+      # assertRedesignUiOffInRelease fails the build if the flag is set on a release
+      # variant.
+      #
+      # Both live only in app/build.gradle.kts, and this workflow built no release
+      # variant at all, so deleting either was invisible to CI. This script builds
+      # release variants with and without the flag and asserts all five cases,
+      # including that the refusal comes from the guard task itself rather than from
+      # any failing release build — matching the task name alone was not enough, and
+      # passed against a guard whose body had been removed.
+      - name: Assert the unfinished redesign cannot reach a release build
+        run: sh app/verify-redesign-guard.sh
 
       - name: Upload test report on failure
         if: failure()

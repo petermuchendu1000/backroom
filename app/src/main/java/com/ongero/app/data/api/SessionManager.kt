@@ -19,6 +19,17 @@ interface TokenStore {
     var accessToken: String?
     var expiresAtMillis: Long
     var serverUserId: String?
+
+    /**
+     * Erase the session entirely, device id included. For Delete Account.
+     *
+     * The device id goes too, so the next launch is a new install as far as the server
+     * is concerned. Keeping it would authenticate straight back into the account that
+     * was just deleted — see AccountWipe's note on ordering, which is why
+     * `ongero_prefs` has to be cleared before this is called.
+     */
+    /** @return false when the write did not reach disk. See SharedPrefsTokenStore.clear. */
+    fun clear(): Boolean
 }
 
 class SharedPrefsTokenStore(private val context: Context) : TokenStore {
@@ -64,6 +75,14 @@ class SharedPrefsTokenStore(private val context: Context) : TokenStore {
         get() = prefs.getString(KEY_SERVER_USER_ID, null)
         set(value) = prefs.edit().putString(KEY_SERVER_USER_ID, value).apply()
 
+    /**
+     * `clear()` rather than four removes, so a key added to this file later cannot be
+     * left behind by a wipe with nothing failing. `commit()` rather than `apply()`,
+     * because apply() returns before the write reaches disk: a process death in that
+     * window would leave the token on a handset whose owner has been told it is gone.
+     */
+    override fun clear(): Boolean = prefs.edit().clear().commit()
+
     private companion object {
         const val PREFS = "ongero_session"
         const val KEY_DEVICE_ID = "device_id"
@@ -75,11 +94,19 @@ class SharedPrefsTokenStore(private val context: Context) : TokenStore {
 
 /** In-memory store for tests and previews. */
 class InMemoryTokenStore(
-    override val deviceId: String = "test-device",
+    override var deviceId: String = "test-device",
     override var accessToken: String? = null,
     override var expiresAtMillis: Long = 0L,
     override var serverUserId: String? = null,
-) : TokenStore
+) : TokenStore {
+    override fun clear(): Boolean {
+        deviceId = ""
+        accessToken = null
+        expiresAtMillis = 0L
+        serverUserId = null
+        return true
+    }
+}
 
 /**
  * Holds the bearer token, and is the only thing that knows how to get another one.

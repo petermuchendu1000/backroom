@@ -296,7 +296,14 @@ CREATE TABLE should_not_survive (i int);
 SELECT 1/0;
 SQL
 run_migrate "$db" "$WORK/m7"
+# `$RC -ne 0` alone passes on ANY non-zero exit, from any cause — including a run
+# that died before it ever reached this probe, in which case the three assertions
+# below all pass for the wrong reason (no table because nothing ran, no ledger row
+# because nothing ran). So the failure is attributed to the probe before anything
+# is concluded from its absence.
 if [ "$RC" -ne 0 ]; then ok "refuses (exit $RC)"; else no "reported SUCCESS on a broken migration"; fi
+contains "and the failure is this probe's, not something earlier" "${PROBE}_broken.sql failed" "$OUT"
+contains "for the reason the probe contains" "division by zero" "$OUT"
 check "the failed migration's table does not exist" "f" \
   "$(psql -tAc "SELECT to_regclass('public.should_not_survive') IS NOT NULL" -d "$db")"
 check "and it has no ledger row" "0" \
@@ -334,6 +341,13 @@ CREATE TABLE atomic_probe (i int);
 SQL
 run_migrate "$db" "$WORK/m7a"
 if [ "$RC" -ne 0 ]; then ok "a rejected ledger row fails the run (exit $RC)"; else no "the run succeeded despite the ledger INSERT being rejected"; fi
+# Attribution, for the same reason as case 7 and more sharply here: this case's
+# whole claim is that the ledger INSERT and the migration body share a transaction.
+# A non-zero exit from any OTHER cause makes `atomic_probe` absent too, so without
+# naming the CHECK violation the assertion below proves only that the file did not
+# run — which is what it was measured doing in two earlier red states.
+contains "because the ledger INSERT was rejected" "no_probe" "$OUT"
+contains "by the check constraint, not by the migration body" "check constraint" "$OUT"
 check "and the migration it belongs to was rolled back with it" "f" \
   "$(psql -tAc "SELECT to_regclass('public.atomic_probe') IS NOT NULL" -d "$db")"
 dropdb_ "$db"
@@ -424,9 +438,21 @@ head_ "9b. Delete Account: nothing in the schema blocks deleting a user"
 # a call — which is every user of a voice-support app. Neither was caught by the
 # service tests, because those mock the repository and never touch a constraint.
 #
-# The last assertion in this case is the one that matters long-term: it does not
-# name the five FKs that were fixed, it asserts that NO foreign key to users(id)
-# is left blocking. A future migration that adds one fails here.
+# The last assertion in this case used to select only constraints whose confrelid
+# is `users`, on the reasoning that a delete can only be blocked by something
+# pointing at the row being deleted. That is false, and it hid a third defect for
+# a whole commit. shares_sharer_id_fkey is ON DELETE CASCADE, so deleting a user
+# deletes their shares; calls_share_id_fkey pointed at `shares` with NO ACTION, so
+# a call born from one of those shares blocked the delete ONE HOP AWAY from any
+# constraint naming `users`. Measured: a SHARER who had a call could not be
+# deleted after 005, while a LISTENER could — and this case passed, because its
+# fixture gave the share to the other user and left the call's share_id NULL,
+# which is the single combination that avoids the blocker.
+#
+# So the fixture below now gives the LEAVER the share, and points the call at it.
+# And the guard is behavioural: the delete either works or it does not. A
+# constraint-name query can only ever assert the absence of the blockers someone
+# already thought of.
 db=$(newdb)
 run_migrate "$db" "$REAL_MIGRATIONS"
 check "baseline run succeeds" "0" "$RC"
@@ -435,12 +461,23 @@ psql -v ON_ERROR_STOP=1 -q -d "$db" >/dev/null <<'SQL'
 INSERT INTO users (id) VALUES
   ('11111111-1111-1111-1111-111111111111'),
   ('22222222-2222-2222-2222-222222222222');
-INSERT INTO calls (sharer_id, listener_id)
-  VALUES ('11111111-1111-1111-1111-111111111111','22222222-2222-2222-2222-222222222222');
+-- The leaver OWNS this share, and the call carries its share_id. That is the live
+-- shape: hub.go's handlePreviewAccept writes share_id onto the call it creates.
+-- With the share owned by the other user, or share_id left NULL, the cascade into
+-- `shares` never fires and calls_share_id_fkey is never exercised.
+INSERT INTO shares (id, sharer_id, topic, tone, preview_text, duration_minutes, matched_listener_id)
+  VALUES ('99999999-9999-9999-9999-999999999999',
+          '11111111-1111-1111-1111-111111111111','t','calm','p',5,
+          '22222222-2222-2222-2222-222222222222');
+INSERT INTO calls (share_id, sharer_id, listener_id)
+  VALUES ('99999999-9999-9999-9999-999999999999',
+          '11111111-1111-1111-1111-111111111111','22222222-2222-2222-2222-222222222222');
 INSERT INTO feedbacks (call_id, by_user_id, rating)
   SELECT id, '11111111-1111-1111-1111-111111111111', 'helped' FROM calls LIMIT 1;
 INSERT INTO audit_logs (event_type, user_id)
   VALUES ('test.event', '11111111-1111-1111-1111-111111111111');
+-- A second share, owned by the OTHER user and matched to the leaver, so the
+-- shares.matched_listener_id SET NULL that 005 added is still exercised.
 INSERT INTO shares (sharer_id, topic, tone, preview_text, duration_minutes, matched_listener_id)
   VALUES ('22222222-2222-2222-2222-222222222222','t','calm','p',5,'11111111-1111-1111-1111-111111111111');
 INSERT INTO reports (reporter_user_id, reported_user_id, reason)
@@ -450,31 +487,61 @@ seed_rc=$?
 # The seed must be asserted before anything is measured: if it silently failed, every
 # count below would read zero and the case would pass having tested nothing.
 check "the fixture actually inserted" "0" "$seed_rc"
-check "one call, one feedback, one audit row, one share, one report" "1,1,1,1,1" \
+check "one call, one feedback, one audit row, two shares, one report" "1,1,1,2,1" \
   "$(psql -d "$db" -tAc "SELECT (SELECT count(*) FROM calls) || ',' || (SELECT count(*) FROM feedbacks) || ',' || (SELECT count(*) FROM audit_logs WHERE event_type='test.event') || ',' || (SELECT count(*) FROM shares) || ',' || (SELECT count(*) FROM reports)")"
+check "and the call really is linked to the leaver's own share" "t" \
+  "$(psql -d "$db" -tAc "SELECT share_id='99999999-9999-9999-9999-999999999999' FROM calls")"
 
 # In an `if`, not bare: this file runs under `set -eu` (:17), and the whole point of
 # this case is that the DELETE fails when the schema is wrong. A bare failing command
 # would kill the script, so the case would take the trailer and every later case down
 # with it instead of printing one FAIL line.
-if psql -v ON_ERROR_STOP=1 -q -d "$db" \
-     -c "DELETE FROM users WHERE id='11111111-1111-1111-1111-111111111111'" >/dev/null 2>&1
-then ok "the user can be deleted at all"
-else no "a user with a call, feedback, audit entry, share and report cannot be deleted"; fi
+#
+# The error is captured rather than discarded, so a FAIL says which constraint
+# blocked instead of only that something did. That is the difference between this
+# case naming the next defect and this case saying "cannot be deleted".
+set +e
+DEL_OUT=$(psql -v ON_ERROR_STOP=1 -q -d "$db" \
+            -c "DELETE FROM users WHERE id='11111111-1111-1111-1111-111111111111'" 2>&1)
+DEL_RC=$?
+set -e
+if [ "$DEL_RC" -eq 0 ]; then ok "the user can be deleted at all"
+else no "a user with a call, feedback, audit entry, share and report cannot be deleted — $(printf '%s' "$DEL_OUT" | tr '\n' ' ')"; fi
 
 check "the call row survives, with the leaver anonymised and the peer untouched" "t" \
   "$(psql -d "$db" -tAc "SELECT sharer_id='00000000-0000-0000-0000-000000000000' AND listener_id='22222222-2222-2222-2222-222222222222' FROM calls")"
+check "the call outlived the share it came from, with the link nulled" "t" \
+  "$(psql -d "$db" -tAc "SELECT share_id IS NULL FROM calls")"
+check "the leaver's own share is gone, as the pre-existing cascade intends" "0" \
+  "$(psql -d "$db" -tAc "SELECT count(*) FROM shares WHERE id='99999999-9999-9999-9999-999999999999'")"
 check "the feedback survives with its author nulled" "t" \
   "$(psql -d "$db" -tAc "SELECT by_user_id IS NULL FROM feedbacks")"
 check "the audit entry survives with its actor nulled" "t" \
   "$(psql -d "$db" -tAc "SELECT user_id IS NULL FROM audit_logs WHERE event_type='test.event'")"
-check "the share survives with its match nulled" "t" \
-  "$(psql -d "$db" -tAc "SELECT matched_listener_id IS NULL FROM shares")"
+check "the other user's share survives with its match nulled" "t" \
+  "$(psql -d "$db" -tAc "SELECT matched_listener_id IS NULL FROM shares WHERE sharer_id='22222222-2222-2222-2222-222222222222'")"
 check "the report survives with the reported user nulled" "t" \
   "$(psql -d "$db" -tAc "SELECT reported_user_id IS NULL AND reporter_user_id IS NOT NULL FROM reports")"
 
-check "no foreign key to users(id) is left blocking a delete" "" \
-  "$(psql -d "$db" -tAc "SELECT string_agg(c.conname, ',' ORDER BY c.conname) FROM pg_constraint c JOIN pg_class t ON t.oid = c.confrelid WHERE t.relname='users' AND c.contype='f' AND c.confdeltype = 'a'")"
+# Not "no FK to users is blocking" — that query is what missed calls_share_id_fkey.
+# This walks the delete OUTWARDS: start at users, follow every FK whose delete
+# action actually removes the child row (CASCADE only; SET NULL and SET DEFAULT
+# leave the child in place and so propagate nothing), and report any NO ACTION or
+# RESTRICT constraint pointing at any table that delete can reach. That is the set
+# of constraints a DELETE FROM users can be stopped by, at any depth.
+check "no foreign key reachable from deleting a user is left blocking" "" \
+  "$(psql -d "$db" -tAc "
+WITH RECURSIVE reachable(rel) AS (
+    SELECT 'users'::regclass
+  UNION
+    SELECT c.conrelid
+      FROM pg_constraint c JOIN reachable r ON c.confrelid = r.rel
+     WHERE c.contype = 'f' AND c.confdeltype = 'c'
+)
+SELECT string_agg(c.conname || ' (on ' || c.conrelid::regclass || ' -> ' || c.confrelid::regclass || ')', ', ' ORDER BY c.conname)
+  FROM pg_constraint c
+  JOIN reachable r ON c.confrelid = r.rel
+ WHERE c.contype = 'f' AND c.confdeltype IN ('a','r')")"
 
 # The tombstone exists, cannot authenticate, and cannot itself be deleted while a
 # call still points at it — deleting it would try to set the default to the row

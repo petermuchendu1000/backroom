@@ -229,27 +229,72 @@ object OngeroFaq {
         id = "faq_anonymous",
         question = "How anonymous am I?",
         questionSw = "Je, siri yangu inalindwa vipi?",
+        // REVIEW BEFORE RELEASE — both languages, and the Swahili by a native speaker.
+        //
+        // The previous version of this answer is false under the decisions recorded in
+        // docs/13_CHAT_PRODUCT_DECISIONS.md, and this is the screen someone reads to
+        // decide whether it is safe to talk. Three of its six bullets had to go:
+        //
+        //   "Your anonymous ID changes periodically"   — D2 gives each device ONE stable
+        //                                                signing key. It does not change.
+        //   "Even we can't identify you from your calls" — D2 + D3 mean we can link a
+        //                                                device's conversations to each other.
+        //   "The only data we keep is your preferences" — D3, D7 and 005: conversations,
+        //                                                media, report evidence and
+        //                                                anonymised call records.
+        //
+        // What stays true, and is worth keeping: voice is never recorded, we ask for no
+        // name or number, and the person you talk to learns nothing about you.
+        //
+        // This says "anonymous to each other, not invisible to us", which is the honest
+        // shape of it. Overclaiming here is worse than claiming less: someone decides
+        // what to disclose based on this paragraph.
         answer = """
-            Very anonymous. Here's what we do:
-            
+            Anonymous to the person you talk to. Not invisible to us.
+
+            What the other person gets:
+
             • Your voice is modified in real-time so you can't be recognized
-            • We never save recordings - calls are not stored anywhere
-            • We don't ask for your name, email, or phone number
-            • Your anonymous ID changes periodically
-            • We don't share data with third parties
-            • Even we can't identify you from your calls
-            
-            The only data we keep is your preferences (topics, settings) which isn't linked to your identity.
+            • A number, not a name - we never ask for your name, email, or phone number
+            • Nothing that carries between conversations
+
+            What we hold:
+
+            • We never record calls. No audio is stored, anywhere, ever
+            • Messages wait on our server only until the other phone collects them
+            • A conversation you both choose to keep is stored until one of you leaves it
+            • Your phone signs its messages, so we can tell that two conversations came
+              from the same phone. We use this to stop people who abuse the service
+            • If someone reports you, that report is kept for 90 days - including after
+              you delete your account
+
+            So: the person on the other end cannot find out who you are. We could connect
+            your conversations to each other if we had to. We would rather tell you that
+            than let you assume otherwise.
         """.trimIndent(),
+        // MACHINE-DRAFTED, NOT REVIEWED. Needs a native Swahili speaker before release.
+        // Leaving the old text would be worse: it still claims we cannot identify you.
         answerSw = """
-            Siri yako inalindwa sana. Tunachofanya:
-            
+            Huwezi kutambulika kwa mtu unayeongea naye. Lakini sisi tunaweza.
+
+            Anachopata mtu mwingine:
+
             • Sauti yako inabadilishwa wakati wa mazungumzo ili usitambulike
-            • Hatuhifadhi mazungumzo - simu hazihifadhiwi popote
-            • Hatuombi jina lako, barua pepe, au nambari ya simu
-            • Kitambulisho chako cha siri kinabadilika mara kwa mara
-            • Hatushiriki data na mtu mwingine
-            • Hata sisi hatuwezi kukutambua kutoka kwa simu zako
+            • Namba, si jina - hatuombi jina lako, barua pepe, au nambari ya simu
+            • Hakuna kinachoendelea kutoka mazungumzo moja hadi mengine
+
+            Tunachohifadhi sisi:
+
+            • Hatuhifadhi sauti ya simu. Hakuna sauti inayohifadhiwa popote, kamwe
+            • Ujumbe unasubiri kwenye seva yetu hadi simu ya mwenzako iuchukue
+            • Mazungumzo mnayokubaliana wote wawili kuyahifadhi yatabaki hadi mmoja wenu aondoke
+            • Simu yako inatia saini ujumbe wake, hivyo tunaweza kujua kwamba mazungumzo
+              mawili yametoka kwenye simu moja. Tunatumia hii kuzuia wanaotumia vibaya huduma
+            • Mtu akikuripoti, ripoti hiyo inahifadhiwa kwa siku 90 - hata baada ya
+              kufuta akaunti yako
+
+            Kwa hivyo: mtu unayeongea naye hawezi kujua wewe ni nani. Sisi tungeweza
+            kuunganisha mazungumzo yako. Tunapendelea kukuambia kuliko ukadhani vinginevyo.
         """.trimIndent(),
         category = "privacy"
     )
