@@ -554,6 +554,398 @@ else ok "the tombstone cannot be deleted out from under the rows that point at i
 dropdb_ "$db"
 
 # =====================================================================
+head_ "9c. The conversation schema that 007_chat_threads.sql adds"
+# =====================================================================
+# 007 is the one file in this repository allowed to create conversation DDL, so
+# every claim RULING-F1 makes about its shape is asserted here against a real
+# PostgreSQL 15 rather than reviewed by reading.
+#
+# Two helpers, defined here because every statement they run is one this case
+# EXPECTS to fail. Under `set -eu` (:17) a bare failing command kills the script:
+# no FAIL line, no trailer, and every later case silently never runs. That exact
+# mistake has already happened in this file once (see the note in case 9b), so the
+# psql call is bracketed by `set +e`/`set -e` and its status captured.
+#
+# No `|| true` and no `2>/dev/null`: the error text is the evidence that the
+# constraint which fired is the one named. Discarding it would turn "some other
+# constraint fired" into a pass, which is how a schema test proves nothing.
+sql_fails() { # sql_fails <description> <sqlstate> <db> <sql>
+  set +e
+  _sf_out=$(psql -v ON_ERROR_STOP=1 -q -v VERBOSITY=verbose -d "$3" -c "$4" 2>&1)
+  _sf_rc=$?
+  set -e
+  if [ "$_sf_rc" -eq 0 ]; then
+    no "$1 — the statement SUCCEEDED, so the constraint did not fire"
+    return 0
+  fi
+  case "$_sf_out" in
+    *"$2"*) ok "$1 (SQLSTATE $2)" ;;
+    *)      no "$1 — it failed, but not with $2: $(printf '%s' "$_sf_out" | tr '\n' ' ')" ;;
+  esac
+}
+
+sql_ok() { # sql_ok <description> <db> <sql>
+  set +e
+  _so_out=$(psql -v ON_ERROR_STOP=1 -q -v VERBOSITY=verbose -d "$2" -c "$3" 2>&1)
+  _so_rc=$?
+  set -e
+  if [ "$_so_rc" -eq 0 ]; then ok "$1"
+  else no "$1 — exit $_so_rc: $(printf '%s' "$_so_out" | tr '\n' ' ')"; fi
+}
+
+CU_A='a0000000-0000-4000-8000-000000000001'
+CU_B='b0000000-0000-4000-8000-000000000002'
+CU_CALL='c0000000-0000-4000-8000-000000000001'
+
+db=$(newdb)
+run_migrate "$db" "$REAL_MIGRATIONS"
+check "baseline run succeeds" "0" "$RC"
+check "007's conversations table exists" "t" \
+  "$(psql -tAc "SELECT to_regclass('public.conversations') IS NOT NULL" -d "$db")"
+
+# ---------------------------------------------- F1: the contested column shapes
+#
+# keep_deadline NULLABLE WITH NO DEFAULT is the single most consequential line in
+# 007. MEASURED against the draft that declares it NOT NULL: POST /conversations
+# raises 23502 and `SELECT count(*) FROM conversations` is 0 — no conversation is
+# ever created and the feature is dead on arrival. This assertion is what stops
+# that being reintroduced by someone who reads NOT NULL as the safer choice.
+check "keep_deadline is nullable with no default (F1)" "YES|NODEFAULT" \
+  "$(psql -d "$db" -tAc "SELECT is_nullable || '|' || coalesce(column_default,'NODEFAULT')
+       FROM information_schema.columns
+      WHERE table_name='conversations' AND column_name='keep_deadline'")"
+
+check "no last_read_n, last_body or preview column on any conversation table (F1)" "(none)" \
+  "$(psql -d "$db" -tAc "SELECT coalesce(string_agg(table_name||'.'||column_name, ',' ORDER BY table_name, column_name),'(none)')
+       FROM information_schema.columns
+      WHERE table_schema='public' AND table_name LIKE 'conversation%'
+        AND column_name IN ('last_read_n','last_body','preview','last_preview','preview_text')")"
+
+check "no conversation_touch trigger, or any other trigger, on a conversation table (F1)" "(none)" \
+  "$(psql -d "$db" -tAc "SELECT coalesce(string_agg(tgname, ',' ORDER BY tgname),'(none)')
+       FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid
+      WHERE NOT t.tgisinternal AND c.relname LIKE 'conversation%'")"
+
+check "last_sender_id and last_has_media are kept (F1)" "last_has_media,last_sender_id" \
+  "$(psql -d "$db" -tAc "SELECT string_agg(column_name, ',' ORDER BY column_name)
+       FROM information_schema.columns
+      WHERE table_name='conversations' AND column_name IN ('last_sender_id','last_has_media')")"
+
+# ------------------------------------------------- D5: BOTH sweep indexes exist
+#
+# Two indexes, not one, and the second is load-bearing rather than belt-and-braces.
+# The draft's single index is on (keep_deadline) WHERE kept_at IS NULL, and that
+# index cannot collect an unarmed row: with keep_deadline NULL no `keep_deadline <
+# NOW()` predicate ever matches, so a conversation whose phone was force-quit and
+# never reported a session end would be retained for ever. D5 says that population
+# exists by design. The definitions are compared in full rather than by name,
+# because an index with the right name and the wrong predicate is the failure mode.
+check "_due is partial on exactly (keep_deadline) WHERE kept_at IS NULL AND keep_deadline IS NOT NULL" \
+  "CREATE INDEX idx_conversations_sweep_due ON public.conversations USING btree (keep_deadline) WHERE ((kept_at IS NULL) AND (keep_deadline IS NOT NULL))" \
+  "$(psql -d "$db" -tAc "SELECT coalesce(pg_get_indexdef(c.oid),'(absent)') FROM pg_class c WHERE c.relname='idx_conversations_sweep_due'")"
+check "_unarmed is partial on exactly (created_at) WHERE kept_at IS NULL AND keep_deadline IS NULL (D5, load-bearing)" \
+  "CREATE INDEX idx_conversations_sweep_unarmed ON public.conversations USING btree (created_at) WHERE ((kept_at IS NULL) AND (keep_deadline IS NULL))" \
+  "$(psql -d "$db" -tAc "SELECT coalesce(pg_get_indexdef(c.oid),'(absent)') FROM pg_class c WHERE c.relname='idx_conversations_sweep_unarmed'")"
+check "and both really are partial, not full indexes with a matching name" "2" \
+  "$(psql -d "$db" -tAc "SELECT count(*) FROM pg_class c JOIN pg_index i ON i.indexrelid = c.oid
+      WHERE c.relname IN ('idx_conversations_sweep_due','idx_conversations_sweep_unarmed')
+        AND i.indpred IS NOT NULL")"
+
+# ------------------------------------ the conversation can actually be created
+#
+# The fixture's own exit code is asserted BEFORE anything is counted. A fixture
+# that failed to insert makes every later assertion read as "correctly absent",
+# and that trap has already bitten this project once (case 9b carries the same
+# guard for the same reason).
+psql -v ON_ERROR_STOP=1 -q -d "$db" >/dev/null <<SQL
+INSERT INTO users (id) VALUES ('$CU_A'), ('$CU_B');
+INSERT INTO calls (id, sharer_id, listener_id) VALUES ('$CU_CALL', '$CU_A', '$CU_B');
+SQL
+conv_seed_rc=$?
+check "the conversation fixture's users and call actually inserted" "0" "$conv_seed_rc"
+
+# POST /conversations as the design specifies it: one statement, ON CONFLICT
+# (origin_call_id), BOTH member rows, the ::conversation_role casts F10 requires,
+# and NO keep_deadline — D5 arms that at client-reported session end, which has
+# not happened at create time. This is the statement that raises 23502 against the
+# draft's NOT NULL.
+cat > "$WORK/create_conversation.sql" <<SQL
+WITH ins AS (
+    INSERT INTO conversations (origin_call_id, topic)
+    VALUES ('$CU_CALL', 'General')
+    ON CONFLICT (origin_call_id) DO NOTHING
+    RETURNING id
+)
+INSERT INTO conversation_members (conversation_id, user_id, role)
+SELECT ins.id, m.uid, m.r::conversation_role
+  FROM ins, (VALUES ('$CU_A'::uuid, 'sharer'), ('$CU_B'::uuid, 'listener')) AS m(uid, r);
+SQL
+set +e
+CONV_OUT=$(psql -v ON_ERROR_STOP=1 -q -v VERBOSITY=verbose -d "$db" -f "$WORK/create_conversation.sql" 2>&1)
+CONV_RC=$?
+set -e
+if [ "$CONV_RC" -eq 0 ]; then ok "a conversation can actually be created, supplying no keep_deadline"
+else no "POST /conversations failed — $(printf '%s' "$CONV_OUT" | tr '\n' ' ')"; fi
+check "one conversation row, two member rows, keep_deadline NULL" "1,2,true" \
+  "$(psql -d "$db" -tAc "SELECT (SELECT count(*) FROM conversations) || ',' ||
+                                (SELECT count(*) FROM conversation_members) || ',' ||
+                                (SELECT (keep_deadline IS NULL)::text FROM conversations)")"
+check "and it is in the _unarmed population, not the _due one" "1,0" \
+  "$(psql -d "$db" -tAc "SELECT (SELECT count(*) FROM conversations WHERE kept_at IS NULL AND keep_deadline IS NULL) || ',' ||
+                                (SELECT count(*) FROM conversations WHERE kept_at IS NULL AND keep_deadline IS NOT NULL)")"
+
+CONV_ID=$(psql -d "$db" -tAc "SELECT id FROM conversations")
+check "the conversation id was read back" "36" "$(printf '%s' "$CONV_ID" | wc -c | tr -d ' ')"
+sql_ok "the conversation can be marked kept" "$db" \
+  "UPDATE conversations SET kept_at = NOW() WHERE id = '$CONV_ID'"
+
+# -------------------------------------------------------- strict contiguity
+#
+# A CORRECTION, MEASURED. The brief for this work described "the strict-contiguity
+# PK on conversation_outbox" as the thing that rejects a gap. IT DOES NOT, and the
+# first assertion below is what proves it: a raw INSERT of sender_n = 3 with no
+# n = 1 or n = 2 present SUCCEEDS. The primary key (conversation_id, sender_id,
+# sender_n) constrains UNIQUENESS — which is what makes a retried send idempotent —
+# and says nothing whatever about gaps.
+#
+# The gap is refused one layer up, by the send statement testing
+# n = conversation_members.sent_n + 1. So the schema element that makes contiguity
+# strict is the sent_n COUNTER, not the PK, and all three facts are asserted
+# separately so that a future change cannot satisfy the headline by accident.
+sql_ok "a raw insert of sender_n=3 with no n=1 or n=2 SUCCEEDS — the PK does not constrain gaps" "$db" \
+  "INSERT INTO conversation_outbox (conversation_id, sender_id, sender_n, body)
+   VALUES ('$CONV_ID', '$CU_A', 3, 'gap')"
+sql_fails "the PK does reject a DUPLICATE (conversation, sender, n) — this is the idempotency of a retry" \
+  "23505" "$db" \
+  "INSERT INTO conversation_outbox (conversation_id, sender_id, sender_n, body)
+   VALUES ('$CONV_ID', '$CU_A', 3, 'dupe')"
+sql_ok "clear the outbox before testing the guard" "$db" "DELETE FROM conversation_outbox"
+
+# The design's send guard, reduced to the contiguity question. Everything else in
+# the real statement (the closed/not_kept/bad_media verdicts) is BUILD 2's; what is
+# being tested here is the schema that makes the guard possible.
+cat > "$WORK/send_guard.sql" <<'SQL'
+WITH guard AS (
+    SELECT m.sent_n
+      FROM conversation_members m
+     WHERE m.conversation_id = :'conv' AND m.user_id = :'sender'
+     FOR UPDATE
+), ins AS (
+    INSERT INTO conversation_outbox (conversation_id, sender_id, sender_n, body)
+    SELECT :'conv', :'sender', :n::bigint, 'hi'
+      FROM guard WHERE :n::bigint = sent_n + 1
+    RETURNING sender_n
+), bump AS (
+    UPDATE conversation_members m SET sent_n = :n::bigint
+     WHERE m.conversation_id = :'conv' AND m.user_id = :'sender'
+       AND EXISTS (SELECT 1 FROM ins)
+    RETURNING m.sent_n
+)
+SELECT CASE WHEN EXISTS (SELECT 1 FROM ins) THEN 'accepted' ELSE 'out_of_order' END;
+SQL
+send_n() { # send_n <n> -> echoes the verdict
+  psql -v ON_ERROR_STOP=1 -tA -d "$db" \
+    -v conv="$CONV_ID" -v sender="$CU_A" -v n="$1" -f "$WORK/send_guard.sql"
+}
+check "n=1 is accepted against sent_n=0" "accepted" "$(send_n 1)"
+check "n=3 is refused as out_of_order — the gap is rejected by sent_n, not by the PK" \
+  "out_of_order" "$(send_n 3)"
+check "...and the refused gap inserted nothing and did not move sent_n" "1,1" \
+  "$(psql -d "$db" -tAc "SELECT (SELECT count(*) FROM conversation_outbox) || ',' ||
+                                (SELECT sent_n FROM conversation_members WHERE user_id='$CU_A')")"
+check "n=2 is then accepted, so the counter is a watermark and not a lock" "accepted" "$(send_n 2)"
+check "...leaving exactly 1,2 in the outbox" "1,2" \
+  "$(psql -d "$db" -tAc "SELECT string_agg(sender_n::text, ',' ORDER BY sender_n) FROM conversation_outbox")"
+
+# ------------------------------------------------- CHECK (read_n <= acked_n)
+#
+# The schema-level backstop for the defect that destroyed undelivered messages: a
+# mark-read that advanced acked_n acknowledged bodies the device never received,
+# after which the fetch returned nothing for ever and the next ack deleted them.
+# The statement-level fix is F2; this CHECK is what makes a regression raise 23514
+# instead of silently destroying three messages.
+#
+# The precondition is asserted first. MEASURED while writing this case: against an
+# EMPTY conversation_members the same UPDATE exits 0, because it matches no row and
+# the CHECK never fires — a textbook vacuous green.
+check "there is a member row for the CHECK to fire on" "2" \
+  "$(psql -d "$db" -tAc "SELECT count(*) FROM conversation_members")"
+sql_fails "CHECK (read_n <= acked_n) fires when read_n is pushed past acked_n" "23514" "$db" \
+  "UPDATE conversation_members SET read_n = 5 WHERE user_id = '$CU_B'"
+check "...and it names the constraint, so a failure says which invariant broke" "1" \
+  "$(psql -d "$db" -tAc "SELECT count(*) FROM pg_constraint
+      WHERE conname = 'conversation_members_read_le_acked' AND contype = 'c'")"
+sql_ok "read_n may be raised as far as acked_n" "$db" \
+  "UPDATE conversation_members SET acked_n = 2, read_n = 2 WHERE user_id = '$CU_B'"
+
+# --------------------------------------------------- the has_content CHECK
+sql_fails "has_content rejects a message with neither body nor media" "23514" "$db" \
+  "INSERT INTO conversation_outbox (conversation_id, sender_id, sender_n, body, media_id)
+   VALUES ('$CONV_ID', '$CU_B', 1, NULL, NULL)"
+sql_fails "has_content rejects an EMPTY-STRING body too, which IS NOT NULL would have admitted" \
+  "23514" "$db" \
+  "INSERT INTO conversation_outbox (conversation_id, sender_id, sender_n, body)
+   VALUES ('$CONV_ID', '$CU_B', 1, '')"
+sql_ok "and accepts a message that has a body" "$db" \
+  "INSERT INTO conversation_outbox (conversation_id, sender_id, sender_n, body)
+   VALUES ('$CONV_ID', '$CU_B', 1, 'real content')"
+
+# ---------------------------------------------------- D2: the signing key
+#
+# A STABLE PER-DEVICE KEY MAKES AN ANONYMOUS USER LINKABLE ACROSS CONVERSATIONS BY
+# THIS SERVICE. The owner was told that and accepted it. The UNIQUE on public_key
+# is not incidental — it is the linkability mechanism — so it is asserted as a
+# behaviour rather than described in a comment nobody runs.
+sql_ok "a device can register a signing key" "$db" \
+  "INSERT INTO device_signing_keys (user_id, algorithm, public_key)
+   VALUES ('$CU_A', 'ed25519', decode(repeat('41', 32), 'hex'))"
+sql_fails "the same public key cannot be claimed by a second account — this is what makes a device linkable" \
+  "23505" "$db" \
+  "INSERT INTO device_signing_keys (user_id, algorithm, public_key)
+   VALUES ('$CU_B', 'ed25519', decode(repeat('41', 32), 'hex'))"
+sql_fails "a key of the wrong length is refused, so a verifier never guesses" "23514" "$db" \
+  "INSERT INTO device_signing_keys (user_id, algorithm, public_key)
+   VALUES ('$CU_B', 'ed25519', decode('4142', 'hex'))"
+
+CU_KEY=$(psql -d "$db" -tAc "SELECT id FROM device_signing_keys WHERE user_id = '$CU_A'")
+check "the key id was read back" "36" "$(printf '%s' "$CU_KEY" | wc -c | tr -d ' ')"
+sql_fails "a signature with no key to check it against is refused" "23514" "$db" \
+  "INSERT INTO conversation_outbox (conversation_id, sender_id, sender_n, body, signature)
+   VALUES ('$CONV_ID', '$CU_A', 3, 'signed', decode(repeat('42', 64), 'hex'))"
+sql_fails "and a key with no signature is refused too" "23514" "$db" \
+  "INSERT INTO conversation_outbox (conversation_id, sender_id, sender_n, body, sender_key_id)
+   VALUES ('$CONV_ID', '$CU_A', 3, 'signed', '$CU_KEY')"
+sql_ok "a message carrying both a signature and its key is accepted" "$db" \
+  "INSERT INTO conversation_outbox (conversation_id, sender_id, sender_n, body, sender_key_id, signature)
+   VALUES ('$CONV_ID', '$CU_A', 3, 'signed', '$CU_KEY', decode(repeat('42', 64), 'hex'))"
+
+# ----------------------------- report_evidence: the three completeness CHECKs
+#
+# A row may not lie about what it is. Each CHECK is exercised with a row that
+# satisfies the other two, so a pass attributes the refusal to the constraint named
+# rather than to whichever one happens to fire first.
+psql -v ON_ERROR_STOP=1 -q -d "$db" >/dev/null <<SQL
+INSERT INTO reports (id, reporter_user_id, reported_user_id, reason, conversation_id)
+VALUES ('d0000000-0000-4000-8000-00000000000d', '$CU_B', '$CU_A', 'other', '$CONV_ID');
+SQL
+rep_seed_rc=$?
+check "the report fixture actually inserted" "0" "$rep_seed_rc"
+REP='d0000000-0000-4000-8000-00000000000d'
+SHA='0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef'
+
+sql_fails "a row claiming to be a file with no path/sha256/byte_size is refused" "23514" "$db" \
+  "INSERT INTO report_evidence (report_id, purge_at, evidence_kind, evidence_source)
+   VALUES ('$REP', NOW() + INTERVAL '90 days', 'file', 'server_held')"
+sql_fails "...and a file whose sha256 is not a sha256 is refused" "23514" "$db" \
+  "INSERT INTO report_evidence (report_id, purge_at, evidence_kind, evidence_source,
+                                evidence_path, sha256, byte_size)
+   VALUES ('$REP', NOW() + INTERVAL '90 days', 'file', 'server_held', '/ev/a.jpg', 'unknown', 10)"
+sql_fails "a row claiming to be text with no body is refused" "23514" "$db" \
+  "INSERT INTO report_evidence (report_id, purge_at, evidence_kind, evidence_source)
+   VALUES ('$REP', NOW() + INTERVAL '90 days', 'text', 'reporter_supplied')"
+sql_fails "...and an empty-string body is not a quoted message either" "23514" "$db" \
+  "INSERT INTO report_evidence (report_id, purge_at, evidence_kind, evidence_source, body)
+   VALUES ('$REP', NOW() + INTERVAL '90 days', 'text', 'reporter_supplied', '')"
+sql_fails "a row may not be both a body and a file" "23514" "$db" \
+  "INSERT INTO report_evidence (report_id, purge_at, evidence_kind, evidence_source,
+                                body, evidence_path, sha256, byte_size)
+   VALUES ('$REP', NOW() + INTERVAL '90 days', 'text', 'reporter_supplied',
+           'quoted', '/ev/b.jpg', '$SHA', 10)"
+sql_ok "a complete text evidence row is accepted" "$db" \
+  "INSERT INTO report_evidence (report_id, conversation_id, purge_at, evidence_kind,
+                                evidence_source, body)
+   VALUES ('$REP', '$CONV_ID', NOW() + INTERVAL '90 days', 'text', 'reporter_supplied',
+           'quoted message kept as evidence')"
+sql_ok "a complete file evidence row is accepted" "$db" \
+  "INSERT INTO report_evidence (report_id, conversation_id, purge_at, evidence_kind,
+                                evidence_source, evidence_path, sha256, byte_size)
+   VALUES ('$REP', '$CONV_ID', NOW() + INTERVAL '90 days', 'file', 'server_held',
+           '/ev/c.jpg', '$SHA', 2048)"
+check "evidence_path is UNIQUE, so one stored object is one row" "1" \
+  "$(psql -d "$db" -tAc "SELECT count(*) FROM pg_constraint c
+      WHERE c.conrelid = 'report_evidence'::regclass AND c.contype = 'u'
+        AND pg_get_constraintdef(c.oid) = 'UNIQUE (evidence_path)'")"
+
+# ------------------------------- D7: the evidence survives BOTH accounts
+#
+# Asserted present FIRST. If the two inserts above had failed, "the evidence row is
+# still there" would read as "correctly absent" and this case would claim the
+# strongest retention guarantee in the schema while testing nothing.
+check "two evidence rows and one report exist before anything is deleted" "2,1" \
+  "$(psql -d "$db" -tAc "SELECT (SELECT count(*) FROM report_evidence) || ',' ||
+                                (SELECT count(*) FROM reports WHERE id='$REP')")"
+set +e
+BOTH_OUT=$(psql -v ON_ERROR_STOP=1 -q -v VERBOSITY=verbose -d "$db" \
+             -c "DELETE FROM users WHERE id IN ('$CU_A', '$CU_B')" 2>&1)
+BOTH_RC=$?
+set -e
+if [ "$BOTH_RC" -eq 0 ]; then ok "BOTH users can be deleted with a conversation, messages, a key and evidence"
+else no "deleting both parties failed — $(printf '%s' "$BOTH_OUT" | tr '\n' ' ')"; fi
+check "both users really are gone" "0" \
+  "$(psql -d "$db" -tAc "SELECT count(*) FROM users WHERE id IN ('$CU_A','$CU_B')")"
+check "the report survives with BOTH actors nulled" "t" \
+  "$(psql -d "$db" -tAc "SELECT reporter_user_id IS NULL AND reported_user_id IS NULL
+                           FROM reports WHERE id='$REP'")"
+check "the evidence survives both accounts, with the copied body intact (D7)" "2,quoted message kept as evidence" \
+  "$(psql -d "$db" -tAc "SELECT (SELECT count(*) FROM report_evidence) || ',' ||
+                                (SELECT body FROM report_evidence WHERE evidence_kind='text')")"
+check "membership and bodies went with the accounts, as they should" "0,0" \
+  "$(psql -d "$db" -tAc "SELECT (SELECT count(*) FROM conversation_members) || ',' ||
+                                (SELECT count(*) FROM conversation_outbox)")"
+# And the evidence outlives the conversation too, which is the half a foreign key
+# would have broken: reports.conversation_id is SET NULL, report_evidence's copy is
+# a bare UUID with no constraint, so it is still there to say where this came from.
+sql_ok "the conversation can then be swept" "$db" \
+  "DELETE FROM conversations WHERE id = '$CONV_ID'"
+check "reports.conversation_id is nulled, report_evidence's copy survives" "true,2" \
+  "$(psql -d "$db" -tAc "SELECT (SELECT (conversation_id IS NULL)::text FROM reports WHERE id='$REP') || ',' ||
+                                (SELECT count(*) FROM report_evidence WHERE conversation_id='$CONV_ID')")"
+
+# ----------------------------------------- D3: the retention enumeration
+#
+# D3 retains conversation metadata broadly, and the cost the owner accepted is that
+# every retained field must be ENUMERABLE, because an open category cannot be
+# published. The enumeration is the set of columns whose catalog comment begins
+# 'RETAINED:'. This asserts that the privacy page's retention table can actually be
+# GENERATED from the catalog rather than transcribed by hand — and that the one
+# table whose rows do not outlive delivery contributes nothing to it.
+check "every table that outlives message bodies contributes retained columns" \
+  "conversation_media,conversation_members,conversations,device_signing_keys,report_evidence,reports,users" \
+  "$(psql -d "$db" -tAc "SELECT string_agg(DISTINCT c.relname, ',' ORDER BY c.relname)
+       FROM pg_class c
+       JOIN pg_namespace n ON n.oid = c.relnamespace
+       JOIN pg_attribute a ON a.attrelid = c.oid
+      WHERE n.nspname='public' AND c.relkind='r' AND a.attnum > 0 AND NOT a.attisdropped
+        AND col_description(c.oid, a.attnum) LIKE 'RETAINED:%'")"
+check "conversation_outbox retains nothing — every row is destroyed on delivery" "0" \
+  "$(psql -d "$db" -tAc "SELECT count(*)
+       FROM pg_class c
+       JOIN pg_attribute a ON a.attrelid = c.oid
+      WHERE c.relname='conversation_outbox' AND a.attnum > 0 AND NOT a.attisdropped
+        AND col_description(c.oid, a.attnum) LIKE 'RETAINED:%'")"
+check "...and every one of its columns is positively marked EPHEMERAL, so none is merely unlabelled" "t" \
+  "$(psql -d "$db" -tAc "SELECT count(*) FILTER (WHERE col_description(c.oid, a.attnum) LIKE 'EPHEMERAL:%')
+                              = count(*)
+       FROM pg_class c
+       JOIN pg_attribute a ON a.attrelid = c.oid
+      WHERE c.relname='conversation_outbox' AND a.attnum > 0 AND NOT a.attisdropped")"
+check "every column of every new conversation table is accounted for, retained or ephemeral" "0" \
+  "$(psql -d "$db" -tAc "SELECT count(*)
+       FROM pg_class c
+       JOIN pg_namespace n ON n.oid = c.relnamespace
+       JOIN pg_attribute a ON a.attrelid = c.oid
+      WHERE n.nspname='public' AND c.relkind='r' AND a.attnum > 0 AND NOT a.attisdropped
+        AND c.relname IN ('conversations','conversation_members','conversation_media',
+                          'conversation_outbox','device_signing_keys','report_evidence')
+        AND coalesce(col_description(c.oid, a.attnum), '') NOT LIKE 'RETAINED:%'
+        AND coalesce(col_description(c.oid, a.attnum), '') NOT LIKE 'EPHEMERAL:%'")"
+check "D4's reciprocity is recorded on the column it gates, not only in a document" "t" \
+  "$(psql -d "$db" -tAc "SELECT col_description('users'::regclass, a.attnum) LIKE '%BOTH DIRECTIONS%'
+       FROM pg_attribute a
+      WHERE a.attrelid = 'users'::regclass AND a.attname = 'last_seen_enabled'")"
+dropdb_ "$db"
+
+# =====================================================================
 head_ "10. The password is never printed"
 # =====================================================================
 # The password under test has to be the one the server actually accepts. An
