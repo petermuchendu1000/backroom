@@ -88,6 +88,8 @@ Three consequences are stated plainly rather than left to be inferred:
 | `byte_size` | `bigint` | RETAINED | the size in bytes. |
 | `purge_at` | `timestamp with time zone` | RETAINED | when the bytes become deletable. Raised, never lowered, when a report cites the file; set to NOW() to doom media in a closed conversation. |
 | `deleted_at` | `timestamp with time zone` | RETAINED | when the bytes were unlinked. Set AFTER the unlink, so a crash can leave a row with no file but never a file with no row. |
+| `unlink_attempts` | `integer` | RETAINED | how many times the sweep has tried and failed to unlink these bytes. Durable because the alarm is a question about the ROW, not about one process: the in-memory counter it replaces reset on every redeploy and never aggregated across instances, so a file failing once on each of three instances never reached the 3-attempt alarm. A counter, not a log: there is no attempt table and no error text. |
+| `unlink_last_error_at` | `timestamp with time zone` | RETAINED | when the most recent unlink attempt failed. One timestamp, overwritten each time, so a stuck row says how long it has been stuck without keeping a history of how it got there. NULL means no attempt has ever failed. |
 
 ## `report_evidence`
 
@@ -107,6 +109,7 @@ Three consequences are stated plainly rather than left to be inferred:
 | `content_type` | `text` | RETAINED | the media type of the copied artefact, where it has one. |
 | `envelope` | `jsonb` | RETAINED | the signature, the signing public key and the pairing facts needed to re-verify a pasted transcript without reading a table that may be gone. DECLARED, NOT WRITTEN: nothing populates it yet. |
 | `deleted_at` | `timestamp with time zone` | RETAINED | when the copied bytes were unlinked. |
+| `source_media_id` | `uuid` | RETAINED | which conversation_media row these copied bytes came from. A BARE UUID WITH NO FOREIGN KEY, like conversation_id above and for the same reason: the original purges at 30 days and this copy at 90, so a SET NULL foreign key would erase the provenance on every row that reaches the age it exists to document, and a CASCADE would delete the evidence D7 says survives. NULL means the reporter supplied the file themselves, or there is no file. |
 
 ## `device_signing_keys`
 
@@ -120,4 +123,4 @@ Three consequences are stated plainly rather than left to be inferred:
 | `revoked_at` | `timestamp with time zone` | RETAINED | when the key stopped being accepted for new messages. The row stays so that messages it already signed remain verifiable. |
 
 
-47 retained, 8 ephemeral, 0 undocumented, 55 columns in total.
+50 retained, 8 ephemeral, 0 undocumented, 58 columns in total.

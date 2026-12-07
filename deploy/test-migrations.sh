@@ -970,6 +970,234 @@ check "D4's reciprocity is recorded on the column it gates, not only in a docume
 dropdb_ "$db"
 
 # =====================================================================
+head_ "9d. The three repairs 008_media_provenance_and_pairing.sql adds"
+# =====================================================================
+# Each of these is a refusal the last build's integrator recorded as needing DDL it
+# was not allowed to write, so each assertion below has a MEASURED red state at
+# 007 that it is here to keep closed:
+#
+#   (1) report_evidence had no reference of any kind to the conversation_media row
+#       its bytes were copied from (conversations.sweep.ts:321-326 says so), so the
+#       sweep's step 1 "will doom a cited original".
+#   (2) a third conversation_members row inserted fine. MEASURED at 007 on PG 15.20:
+#       `INSERT 0 1`, count 3, and the `peer.user_id <> me.user_id` join every
+#       statement is built on returned 2 ROWS for one caller.
+#   (3) the unlink attempt counter was a process-local Map (sweep.ts:208-218), lost
+#       on restart and never aggregated across instances.
+db=$(newdb)
+run_migrate "$db" "$REAL_MIGRATIONS"
+check "baseline run succeeds" "0" "$RC"
+
+MP_A='a8000000-0000-4000-8000-000000000001'
+MP_B='b8000000-0000-4000-8000-000000000002'
+MP_C='c8000000-0000-4000-8000-000000000003'
+MP_D='d8000000-0000-4000-8000-000000000004'
+MP_CALL1='18000000-0000-4000-8000-000000000001'
+MP_CALL2='18000000-0000-4000-8000-000000000002'
+MP_CONV1='28000000-0000-4000-8000-000000000001'
+MP_CONV2='28000000-0000-4000-8000-000000000002'
+MP_MED_CITED='38000000-0000-4000-8000-000000000001'
+MP_MED_LOOSE='38000000-0000-4000-8000-000000000002'
+MP_REP='48000000-0000-4000-8000-000000000001'
+
+# set +e AROUND THE HEREDOC, not just the capture after it: this file is `set -eu`
+# (:17), so a failing psql inside a bare heredoc kills the script before
+# `seed_rc=$?` can be reached — which is how a previous version of case 9b printed
+# 64 PASS lines, no FAIL lines and no trailer. Note the fixture inserts only the
+# SHARER of each conversation: the listener rows are inserted below, by name, so
+# that a cap which wrongly blocked the second legitimate member fails a check that
+# says so rather than collapsing the whole fixture into one unattributable error.
+set +e
+psql -v ON_ERROR_STOP=1 -q -d "$db" >/dev/null <<SQL
+INSERT INTO users (id) VALUES ('$MP_A'), ('$MP_B'), ('$MP_C'), ('$MP_D');
+INSERT INTO calls (id, sharer_id, listener_id, status) VALUES
+  ('$MP_CALL1', '$MP_A', '$MP_B', 'ended'),
+  ('$MP_CALL2', '$MP_C', '$MP_D', 'ended');
+INSERT INTO conversations (id, origin_call_id, topic) VALUES
+  ('$MP_CONV1', '$MP_CALL1', 'provenance'),
+  ('$MP_CONV2', '$MP_CALL2', 'the race');
+INSERT INTO conversation_members (conversation_id, user_id, role)
+  VALUES ('$MP_CONV1', '$MP_A', 'sharer');
+INSERT INTO conversation_members (conversation_id, user_id, role)
+  VALUES ('$MP_CONV2', '$MP_C', 'sharer');
+INSERT INTO conversation_media (id, conversation_id, uploader_id, object_path, content_type, byte_size, purge_at)
+  VALUES ('$MP_MED_CITED', '$MP_CONV1', '$MP_A', 'media/cited.jpg',  'image/jpeg', 1234, NOW() + INTERVAL '30 days'),
+         ('$MP_MED_LOOSE', '$MP_CONV1', '$MP_A', 'media/uncited.jpg','image/jpeg', 4321, NOW() + INTERVAL '30 days');
+INSERT INTO reports (id, reporter_user_id, reported_user_id, reason, conversation_id)
+  VALUES ('$MP_REP', '$MP_B', '$MP_A', 'other', '$MP_CONV1');
+SQL
+seed_rc=$?
+set -e
+# ASSERTED BEFORE ANYTHING IS MEASURED. A seed that aborted on a bad enum once made
+# three tables read "correctly empty" in this repo, and every count below would read
+# zero while the case reported success.
+check "the fixture actually inserted" "0" "$seed_rc"
+check "two conversations, one member each, two media rows, one report" "2,2,2,1" \
+  "$(psql -d "$db" -tAc "SELECT (SELECT count(*) FROM conversations) || ',' ||
+                                (SELECT count(*) FROM conversation_members) || ',' ||
+                                (SELECT count(*) FROM conversation_media) || ',' ||
+                                (SELECT count(*) FROM reports)")"
+
+# --------------------------------- (2) a conversation may have exactly two members
+#
+# THE SECOND MEMBER FIRST. A constraint that capped the table at ONE row per
+# conversation, or that collided on a DEFAULTED slot value, would refuse this insert
+# and so kill the feature outright — and it would still pass a careless "the third
+# one failed" assertion. So the legitimate insert is asserted before the refusal is.
+sql_ok "the SECOND, legitimate member still inserts — a cap that blocked this would kill the feature" \
+  "$db" "INSERT INTO conversation_members (conversation_id, user_id, role)
+           VALUES ('$MP_CONV1', '$MP_B', 'listener')"
+check "...leaving that conversation with its two members" "2" \
+  "$(psql -d "$db" -tAc "SELECT count(*) FROM conversation_members WHERE conversation_id='$MP_CONV1'")"
+
+# Both roles, because the constraint is on (conversation_id, role) and a third member
+# can only arrive wearing one of the two. Testing one role would leave the other open.
+sql_fails "a THIRD member is refused — as a listener" "23505" "$db" \
+  "INSERT INTO conversation_members (conversation_id, user_id, role)
+     VALUES ('$MP_CONV1', '$MP_C', 'listener')"
+sql_fails "a THIRD member is refused — as a sharer too" "23505" "$db" \
+  "INSERT INTO conversation_members (conversation_id, user_id, role)
+     VALUES ('$MP_CONV1', '$MP_C', 'sharer')"
+check "and the refusals left the two legitimate members untouched" "2" \
+  "$(psql -d "$db" -tAc "SELECT count(*) FROM conversation_members WHERE conversation_id='$MP_CONV1'")"
+
+# WHY IT HOLDS UNDER CONCURRENCY, measured rather than argued. A BEFORE INSERT
+# trigger counting rows was the obvious candidate and is racy: two transactions under
+# READ COMMITTED each see one existing member, each allow, both commit, four members.
+# So conversation 2 has only its sharer, and two overlapping transactions both try to
+# become its listener. The winner holds the index entry uncommitted; the loser must
+# BLOCK on it and then raise 23505 once the winner commits.
+cat > "$WORK/conc_winner.sql" <<SQL
+BEGIN;
+INSERT INTO conversation_members (conversation_id, user_id, role)
+  VALUES ('$MP_CONV2', '$MP_D', 'listener');
+SELECT pg_sleep(3);
+COMMIT;
+SQL
+psql -v ON_ERROR_STOP=1 -q -d "$db" -f "$WORK/conc_winner.sql" >"$WORK/conc_winner.out" 2>&1 &
+conc_pid=$!
+# Long enough for the winner to have taken the index entry, short enough to still be
+# inside its 3-second hold.
+sleep 1
+# lock_timeout so a schema with NO unique index cannot wedge the suite: without one
+# the loser does not block at all and simply succeeds, which is the red state.
+set +e
+CONC_OUT=$(psql -v ON_ERROR_STOP=1 -q -v VERBOSITY=verbose -d "$db" \
+             -c "SET lock_timeout = '20s'" \
+             -c "INSERT INTO conversation_members (conversation_id, user_id, role)
+                   VALUES ('$MP_CONV2', '$MP_A', 'listener')" 2>&1)
+CONC_RC=$?
+wait "$conc_pid"
+conc_win_rc=$?
+# Read while set -e is still off: if the file is absent the variable is empty and the
+# suite carries on, rather than a missing file killing the script. No 2>/dev/null.
+CONC_WIN_OUT=$(cat "$WORK/conc_winner.out")
+set -e
+# The winner's own exit code, asserted FIRST: if it failed there was no committed row
+# to collide with, so the loser's refusal would prove nothing.
+if [ "$conc_win_rc" -eq 0 ]; then
+  ok "the concurrent winner committed its member row"
+else
+  no "the concurrent winner failed, so the loser's refusal proves nothing — $(printf '%s' "$CONC_WIN_OUT" | tr '\n' ' ')"
+fi
+if [ "$CONC_RC" -eq 0 ]; then
+  no "the concurrent loser's insert SUCCEEDED — the cap does not hold under concurrency, which is exactly how a counting trigger fails"
+else
+  contains "the concurrent loser blocked and was then refused" "23505" "$CONC_OUT"
+fi
+check "so the raced conversation has exactly two members, not three" "2" \
+  "$(psql -d "$db" -tAc "SELECT count(*) FROM conversation_members WHERE conversation_id='$MP_CONV2'")"
+check "the enforcement is a UNIQUE INDEX on (conversation_id, role), not a count somebody takes" "u|true|conversation_id,role" \
+  "$(psql -d "$db" -tAc "SELECT con.contype::text || '|' || i.indisunique::text || '|' ||
+            (SELECT string_agg(a.attname, ',' ORDER BY k.ord)
+               FROM unnest(con.conkey) WITH ORDINALITY AS k(att, ord)
+               JOIN pg_attribute a ON a.attrelid = con.conrelid AND a.attnum = k.att)
+       FROM pg_constraint con JOIN pg_index i ON i.indexrelid = con.conindid
+      WHERE con.conname = 'conversation_members_one_per_role'")"
+
+# ------------------------------------- (1) evidence knows which original it copied
+#
+# D7 says report_evidence survives both accounts AND the conversation, so this
+# reference must not be a cascading foreign key — the design is that evidence is an
+# independent COPY. MEASURED on PG 15.20 while choosing: with ON DELETE CASCADE,
+# deleting the media row took the evidence row with it (count 1 -> 0); with ON DELETE
+# SET NULL the row survived with evidence_path and sha256 intact but source_media_id
+# NULL — the provenance erased on day 30 of a 90-day hold, which is the designed
+# steady state, not an edge case. Hence a bare UUID, like conversation_id beside it.
+check "report_evidence.source_media_id exists, and is a bare uuid" "uuid|YES" \
+  "$(psql -d "$db" -tAc "SELECT data_type || '|' || is_nullable FROM information_schema.columns
+      WHERE table_name='report_evidence' AND column_name='source_media_id'")"
+check "report_evidence's ONLY foreign key is still report_id -> reports (D7)" "report_evidence_report_id_fkey -> reports" \
+  "$(psql -d "$db" -tAc "SELECT string_agg(conname || ' -> ' || confrelid::regclass::text, ', ' ORDER BY conname)
+       FROM pg_constraint WHERE conrelid='report_evidence'::regclass AND contype='f'")"
+sql_ok "evidence can be registered against the original it was copied from" "$db" \
+  "INSERT INTO report_evidence (report_id, conversation_id, purge_at, evidence_kind,
+                                evidence_source, evidence_path, sha256, byte_size, source_media_id)
+     VALUES ('$MP_REP', '$MP_CONV1', NOW() + INTERVAL '90 days', 'file', 'server_held',
+             'evidence/copy.jpg', repeat('b', 64), 1234, '$MP_MED_CITED')"
+# THE QUESTION STEP 1 COULD NOT ASK. One of the two media rows is cited by a live
+# report and the other is not, and the predicate must separate them — a reference
+# that matched both, or neither, would still pass a one-row fixture.
+check "the sweep can now tell a cited original from an uncited one" "media/cited.jpg" \
+  "$(psql -d "$db" -tAc "SELECT string_agg(md.object_path, ',' ORDER BY md.object_path)
+       FROM conversation_media md
+      WHERE EXISTS (SELECT 1 FROM report_evidence re
+                     WHERE re.source_media_id = md.id
+                       AND re.deleted_at IS NULL
+                       AND re.purge_at > NOW())")"
+sql_fails "a TEXT evidence row may not carry media provenance" "23514" "$db" \
+  "INSERT INTO report_evidence (report_id, purge_at, evidence_kind, evidence_source, body, source_media_id)
+     VALUES ('$MP_REP', NOW() + INTERVAL '90 days', 'text', 'server_held', 'quoted', '$MP_MED_CITED')"
+# AND NOW THE MEASUREMENT D7 ASKS FOR: delete the original, show the copy intact.
+sql_ok "the cited ORIGINAL can be deleted, as the 30-day media clock will delete it" "$db" \
+  "DELETE FROM conversation_media WHERE id = '$MP_MED_CITED'"
+# coalesce, not a bare comparison: with the ON DELETE SET NULL variant this column is
+# NULL, the comparison is NULL, the whole concatenation is NULL and the assertion would
+# fail having printed nothing. The red has to NAME what went wrong.
+check "the evidence row survives it, with path, sha256 and provenance all intact (D7)" "1|evidence/copy.jpg|bbbbbbbb|true" \
+  "$(psql -d "$db" -tAc "SELECT count(*) || '|' || coalesce(max(evidence_path), 'PATH-GONE') || '|' ||
+                                coalesce(left(max(sha256), 8), 'SHA-GONE') || '|' ||
+                                coalesce(bool_and(source_media_id = '$MP_MED_CITED')::text, 'PROVENANCE-NULLED')
+       FROM report_evidence WHERE evidence_kind = 'file'")"
+
+# ------------------------------------------ (3) the unlink counter is durable
+check "conversation_media carries an attempt counter, NOT NULL, defaulting to 0" "integer|NO|0|timestamp with time zone|YES" \
+  "$(psql -d "$db" -tAc "SELECT string_agg(data_type || '|' || is_nullable ||
+            CASE WHEN column_default IS NULL THEN '' ELSE '|' || column_default END,
+            '|' ORDER BY column_name)
+       FROM information_schema.columns
+      WHERE table_name='conversation_media'
+        AND column_name IN ('unlink_attempts','unlink_last_error_at')")"
+sql_ok "a failed unlink can record itself on the row" "$db" \
+  "UPDATE conversation_media
+      SET unlink_attempts = unlink_attempts + 1, unlink_last_error_at = NOW()
+    WHERE id = '$MP_MED_LOOSE'"
+# A SEPARATE psql INVOCATION, which is the whole point of the column: the Map it
+# replaces lived in one process, so a count that survives a new backend is the
+# property under test and not an implementation detail. Nothing in this assertion
+# would be true of the in-memory counter.
+check "and the count is still there from a NEW connection — which the process-local Map never was" "1|true" \
+  "$(psql -d "$db" -tAc "SELECT unlink_attempts || '|' || (unlink_last_error_at IS NOT NULL)
+       FROM conversation_media WHERE id = '$MP_MED_LOOSE'")"
+sql_fails "a negative attempt count is refused" "23514" "$db" \
+  "UPDATE conversation_media SET unlink_attempts = -1 WHERE id = '$MP_MED_LOOSE'"
+
+# D3: all three new columns must be NAMED in the retention enumeration, or case 11
+# below is the only thing standing between an undisclosed field and a published
+# privacy page. This asserts the three by name, so a regenerated document that
+# happened to match a schema missing one of them cannot read as green.
+check "all three new columns are marked RETAINED, by name" \
+  "conversation_media.unlink_attempts,conversation_media.unlink_last_error_at,report_evidence.source_media_id" \
+  "$(psql -d "$db" -tAc "SELECT string_agg(c.relname || '.' || a.attname, ',' ORDER BY c.relname, a.attname)
+       FROM pg_class c
+       JOIN pg_namespace n ON n.oid = c.relnamespace
+       JOIN pg_attribute a ON a.attrelid = c.oid
+      WHERE n.nspname='public' AND a.attnum > 0 AND NOT a.attisdropped
+        AND a.attname IN ('source_media_id','unlink_attempts','unlink_last_error_at')
+        AND col_description(c.oid, a.attnum) LIKE 'RETAINED:%'")"
+dropdb_ "$db"
+
+# =====================================================================
 head_ "10. The password is never printed"
 # =====================================================================
 # The password under test has to be the one the server actually accepts. An
