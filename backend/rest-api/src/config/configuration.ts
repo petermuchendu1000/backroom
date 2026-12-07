@@ -93,6 +93,15 @@ export default () => ({
     projectId: process.env.FCM_PROJECT_ID || 'backroom-b51b1',
   },
 
+  // Where chat media lives on disk. Delete Account unlinks the leaving user's
+  // own subtree (<root>/users/<uuid>) synchronously; the expiry sweeper remains
+  // the backstop for everything else, with the worst case the owner accepted in
+  // decision D1. This must point at the same root the upload path writes to, so
+  // a wrong value here is a silent retention leak rather than an error.
+  media: {
+    root: process.env.MEDIA_ROOT || './media',
+  },
+
   // Subscription pricing (in KES)
   subscription: {
     monthlyPrice: parseInt(process.env.SUBSCRIPTION_MONTHLY_PRICE ?? '500', 10),

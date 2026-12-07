@@ -549,6 +549,22 @@ func (h *Hub) handlePreviewAccept(client *Client, payload interface{}) {
 	}
 	log.Printf("   ✓ Parsed share: sharerID=%s, topic=%s", share.SharerID, share.Topic)
 
+	// The two peers must be two people. The matcher refuses to offer a share to its
+	// own sharer (internal/matching/matcher.go findListener, "is the sharer"), but
+	// this is the only place a call is actually created and it took the accepting
+	// socket on trust — and the sharer's own client is handed this shareId in the
+	// shareQueued reply above, so replaying it needs nothing it does not already have.
+	//
+	// Checked before anything is mutated: past this point the share is deleted and the
+	// accepting user is pulled from the available set, so a self-accept would also
+	// destroy a share no real listener had yet been offered.
+	if share.SharerID == client.userID {
+		log.Printf("   ❌ %s tried to accept its own share %s — refusing", client.userID, shareID)
+		log.Printf("═══════════════════════════════════════════════════")
+		h.sendError(client, "selfMatch", "You cannot accept your own share")
+		return
+	}
+
 	// Create a call ID
 	callID := generateUUID()
 	log.Printf("   📞 Generated callID: %s", callID)
@@ -1097,13 +1113,35 @@ func (h *Hub) handleReport(client *Client, payload interface{}) {
 		log.Printf("   ⚠️ Could not find call data for callId: %s (may have already ended)", callID)
 	}
 
+	// Who was reported is the OTHER side of this call — which first requires that the
+	// reporter is one of the two sides at all.
+	//
+	// This was a bare if/else on the sharer, so every sender who was not the sharer
+	// was attributed as reporting the sharer, third parties included. A callId is not
+	// a secret: it is in both peers' matchMade payloads and in a log line below, and
+	// anyone holding one could manufacture a report naming that call's sharer plus a
+	// block against them. Both are written without expiry (internal/redis/client.go
+	// StoreReport and BlockUser), and under owner decision D7 the report is meant to
+	// outlive both accounts — so a misattribution here is one the misattributed
+	// person can never get removed. The same three-way resolution forwardSignal,
+	// handleEndCall and handleMuteState already use.
+	//
+	// A nil callData is NOT an attack and is still accepted: the report screen is
+	// reached after the call ends, and handleEndCall has already deleted the record
+	// by then. With no record there is no pair to check against, so the report is
+	// stored with no reported user and no block, exactly as before.
 	var reportedUserID string
 	if callData != nil {
-		// Determine who was reported (the other party)
-		if client.userID == callData.SharerID {
+		switch client.userID {
+		case callData.SharerID:
 			reportedUserID = callData.ListenerID
-		} else {
+		case callData.ListenerID:
 			reportedUserID = callData.SharerID
+		default:
+			log.Printf("   ❌ Reporter %s is not part of call %s — refusing", client.userID, callID)
+			log.Printf("═══════════════════════════════════════════════════")
+			h.sendError(client, "notInCall", "You are not part of this call")
+			return
 		}
 		log.Printf("   reportedUserID: %s", reportedUserID)
 	}

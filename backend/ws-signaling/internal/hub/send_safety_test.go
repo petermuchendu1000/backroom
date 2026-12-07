@@ -75,7 +75,7 @@ func TestSendToClient_ABackedUpClientIsNotDroppedSilently(t *testing.T) {
 	h.clients["slow"] = c
 	h.mu.Unlock()
 
-	var logged bytes.Buffer
+	var logged syncBuffer
 	log.SetOutput(&logged)
 	t.Cleanup(func() { log.SetOutput(os.Stderr) })
 
@@ -96,7 +96,7 @@ func TestSendToClient_ABackedUpClientIsNotDroppedSilently(t *testing.T) {
 // The return value must stay honest: false when nothing was queued, true when it was.
 func TestSendToClient_ReportsWhetherItQueued(t *testing.T) {
 	h, _ := testHub(t)
-	log.SetOutput(&bytes.Buffer{})
+	log.SetOutput(&syncBuffer{})
 	t.Cleanup(func() { log.SetOutput(os.Stderr) })
 
 	c := &Client{hub: h, send: make(chan []byte, 1), closing: make(chan struct{}), userID: "u"}
@@ -113,6 +113,43 @@ func TestSendToClient_ReportsWhetherItQueued(t *testing.T) {
 	if h.sendToClient("nobody", models.Message{Type: models.MsgTypePong}) {
 		t.Error("sendToClient claimed it queued a message for a user who is not connected")
 	}
+}
+
+// syncBuffer is a bytes.Buffer that may be written and read from different
+// goroutines. log.SetOutput installs a PROCESS-WIDE sink, and a plain bytes.Buffer
+// there is a data race waiting for a second logger.
+//
+// There is one, and it outlives the test that created it.
+// TestSendToClient_SurvivesCloseRacingSend starts `go h.Run()` and never stops it —
+// the hub has no shutdown — and each of its 300 unregister rounds spawns the cleanup
+// goroutine in Run's unregister case, which logs. Its wg.Wait() waits for the churn
+// and sender goroutines, not for those. So they are still logging into whatever sink
+// the NEXT test installs, and `-race` fails that test rather than this one.
+//
+// Measured at HEAD with this file unchanged and nothing of the pairing work present:
+// 3 of 12 `go test -race -count=5 ./internal/hub/` runs failed on
+// TestSendToClient_ABackedUpClientIsNotDroppedSilently with WARNING: DATA RACE,
+// bytes.(*Buffer).String at send_safety_test.go:87 against log.Printf from the
+// cleanup goroutine. Locking the sink is the local fix; the leak itself would need a
+// stop path on Hub.Run, which is a production change this does not make.
+//
+// It weakens no assertion: each test's own log lines are written synchronously on the
+// test goroutine before String() is read.
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
 }
 
 // newTestClient builds a client the hub can register, with no websocket behind it.

@@ -72,7 +72,7 @@ jobs:
       # would have let 60 tests disappear without turning CI red. Raise it in the
       # same commit that adds tests.
       #
-      # 93 = the count on this commit, measured by this same awk line.
+      # 107 = the count on this commit, measured by this same awk line.
       #
       # pipefail is required: without it `tee` returns 0 and a genuine test failure
       # is swallowed.
@@ -84,7 +84,7 @@ jobs:
           executed=$(awk '/--- (PASS|FAIL):/ {n++} END {print n+0}' "$log")
           skipped=$(awk '/--- SKIP:/ {n++} END {print n+0}' "$log")
           echo "Go: $executed test(s)/subtest(s) executed, $skipped skipped"
-          test "$executed" -ge 93
+          test "$executed" -ge 107
           test "$skipped" -eq 0
 
   # Redis is where blocked_users:* and report:* live, and they are the only keys
@@ -184,8 +184,20 @@ jobs:
       # Enabled with the first *.spec.ts, as the note here said it should be.
       # Still no --passWithNoTests: an empty suite must stay distinguishable from a
       # passing one, so jest exiting 1 on "No tests found" is the behaviour we want.
+      # Same guard as the Go and Android jobs, for the same reason: `npm test` exits 0
+      # for a spec file that has quietly stopped collecting tests, so BUILD SUCCESSFUL
+      # does not prove the suite ran. 121 across 9 suites on this commit, measured by
+      # this same awk line. Raise it in the same commit that adds tests.
+      #
+      # pipefail is required: without it `tee` returns 0 and a real failure is swallowed.
       - name: Test
-        run: npm test
+        run: |
+          set -o pipefail
+          log="$RUNNER_TEMP/jest.log"
+          npm test 2>&1 | tee "$log"
+          total=$(awk '/^Tests:/ {for (i = 1; i <= NF; i++) if ($i == "total") print $(i-1)}' "$log" | tail -1)
+          echo "Jest: ${total:-0} test(s) total"
+          test "${total:-0}" -ge 121
 
   android:
     name: app (Android unit tests)

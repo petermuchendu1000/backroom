@@ -58,3 +58,6 @@ keystore.properties
 # Published APKs are build output, served from the server, not stored in git.
 downloads/*.apk
 
+
+# Kotlin incremental-compilation scratch, written by Gradle at the repo root.
+.kotlin/
