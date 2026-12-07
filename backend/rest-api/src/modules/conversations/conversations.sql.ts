@@ -170,12 +170,43 @@ verdict AS (
              WHEN g.kept_at   IS NULL        THEN 'not_kept'
              WHEN $3::bigint <= g.sent_n     THEN 'already_accepted'
              WHEN $3::bigint <> g.sent_n + 1 THEN 'out_of_order'
+             -- md.purge_at > NOW() IS THE FOURTH TERM AND IT WAS MISSING.
+             --
+             -- deleted_at is only written AFTER the sweep has unlinked the bytes, and
+             -- the sweep looks once an hour. So a media row that is PAST its purge_at
+             -- but not yet collected still satisfied the three terms above: the send
+             -- was 'accepted', the bubble said Sent, and the sweep then unlinked the
+             -- bytes within the hour, leaving the recipient a permanent 404 for a
+             -- message they were told had arrived. For this product that is the worst
+             -- shape a bug can take — the person believes the hardest thing they had
+             -- to say got there.
+             --
+             -- It also makes media.constants.ts's mediaRetentionMatchesTheSweep()
+             -- claim true for the first time. That function asserts
+             -- 721 - 1 == 30 * 24, an arithmetic identity between two constants, and
+             -- was presented as guaranteeing that "a media file outlives the message
+             -- that points at it". It could not: the 30 days runs from UPLOAD while
+             -- the outbox backstop runs from SEND, and this statement had no purge_at
+             -- term at all, so an upload left for 30 days and then sent was accepted
+             -- against bytes already due for deletion. An adversary pass measured
+             -- exactly that (200/accepted, last_has_media true, bytes gone on the next
+             -- sweep run, recipient GET 404). With this term the anchors no longer
+             -- have to agree: a doomed original cannot be attached to a new message,
+             -- whatever clock doomed it.
+             --
+             -- No legitimate send is affected: purge_at is 30 days out for live
+             -- conversation media, and step 1 only pulls it to NOW() for conversations
+             -- that are closed or have lost consent, where the verdict above is
+             -- already 'closed' or 'not_kept'. The refusal the client sees is
+             -- bad_media, which is exactly D8's "Photo could not be sent — pick
+             -- another", and not a retry that cannot work.
              WHEN $5::uuid IS NOT NULL
               AND NOT EXISTS (SELECT 1 FROM conversation_media md
                                WHERE md.id              = $5::uuid
                                  AND md.conversation_id = $1::uuid
                                  AND md.uploader_id     = $2::uuid
-                                 AND md.deleted_at IS NULL)
+                                 AND md.deleted_at IS NULL
+                                 AND md.purge_at > NOW())
                                              THEN 'bad_media'
              ELSE 'accepted'
            END AS v

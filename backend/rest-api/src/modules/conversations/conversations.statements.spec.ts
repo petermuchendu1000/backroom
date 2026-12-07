@@ -761,6 +761,46 @@ describe('conversations statements, against a real PostgreSQL', () => {
       expect(row.last_has_media).toBe(true);
     });
 
+    it('refuses media that is PAST ITS purge_at but not yet swept', async () => {
+      // THE WINDOW. deleted_at is written only after the sweep has unlinked the
+      // bytes, and the sweep looks once an hour — so for up to an hour a row sits
+      // past its purge_at with its deleted_at still NULL. Before the purge_at term
+      // was added to SEND_MESSAGE that row was still sendable: the send answered
+      // 'accepted', the sender's bubble said Sent, and the next sweep run unlinked
+      // the bytes, leaving the recipient a permanent 404 for a message they had been
+      // told arrived.
+      //
+      // The fixture's own INSERT is asserted BEFORE the behaviour, so a seed that
+      // failed cannot read as a correct refusal.
+      await seedPair(ds, { kept: true });
+      const [media] = await ds.query(
+        `INSERT INTO conversation_media
+                (conversation_id, uploader_id, object_path, content_type,
+                 byte_size, purge_at)
+         VALUES ($1, $2, $3, 'image/jpeg', 10, NOW() - INTERVAL '1 minute')
+         RETURNING id, deleted_at, purge_at <= NOW() AS expired`,
+        [
+          ID.conversation,
+          ID.sharer,
+          `users/${ID.sharer}/past-purge-${Date.now()}`,
+        ],
+      );
+      expect(media.id).toBeTruthy();
+      // The row really is in the window this test is about: expired AND not swept.
+      expect(media.expired).toBe(true);
+      expect(media.deleted_at).toBeNull();
+
+      const r = await service.send(ID.sharer, ID.conversation, 1, null, media.id);
+      expect(r.verdict).toBe('bad_media');
+      // And nothing was written: no outbox row, and sent_n did not move.
+      const [{ n }] = await ds.query(
+        `SELECT count(*)::text AS n FROM conversation_outbox
+          WHERE conversation_id = $1`,
+        [ID.conversation],
+      );
+      expect(n).toBe('0');
+    });
+
     it('refuses media the PEER uploaded, even to this same conversation', async () => {
       const fixture = await seedPair(ds, { kept: true });
       expect(fixture).toEqual({ users: 4, conversations: 1, members: 2 });

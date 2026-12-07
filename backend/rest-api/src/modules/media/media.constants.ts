@@ -57,6 +57,25 @@ export const MEDIA_RETENTION_DAYS = 30;
 export const MEDIA_RETENTION_INTERVAL = `${MEDIA_RETENTION_DAYS} days`;
 
 /**
+ * How long the upload read will wait with NO BODY PROGRESS before refusing.
+ *
+ * NOT a limit on how long an upload may take — the timer is reset by every
+ * chunk that arrives (media.service.ts readCapped), so it bounds SILENCE. That
+ * distinction is the whole design: this product's users are on mobile data in
+ * Kenya, and a slow upload must not be killed for being slow. What must be
+ * killed is a client that declares a length and then stops sending.
+ *
+ * WHY IT EXISTS AT ALL, MEASURED: before it, declaring `Content-Length:
+ * 5242880` and writing 846 bytes without ending the body held the socket for
+ * 312 seconds, bounded only by Node's server.requestTimeout. One small write
+ * bought five minutes of a socket on an endpoint with no rate limit.
+ *
+ * 30 seconds, not 5: a phone that has stalled for half a minute on a single
+ * chunk has lost the connection, and a 3G hiccup is shorter than that.
+ */
+export const UPLOAD_STALL_MS = 30_000;
+
+/**
  * The two content types this endpoint will store, which is NARROWER than the
  * four 007's CHECK admits (007_chat_threads.sql:248-249).
  *
@@ -79,25 +98,6 @@ export const MEDIA_RETENTION_INTERVAL = `${MEDIA_RETENTION_DAYS} days`;
  * writes satisfies the CHECK. Widening it later means writing the MP4 rebuild
  * first, not relaxing this list.
  */
-/**
- * How long the upload read will wait with NO BODY PROGRESS before refusing.
- *
- * NOT a limit on how long an upload may take — the timer is reset by every
- * chunk that arrives (media.service.ts readCapped), so it bounds SILENCE. That
- * distinction is the whole design: this product's users are on mobile data in
- * Kenya, and a slow upload must not be killed for being slow. What must be
- * killed is a client that declares a length and then stops sending.
- *
- * WHY IT EXISTS AT ALL, MEASURED: before it, declaring `Content-Length:
- * 5242880` and writing 846 bytes without ending the body held the socket for
- * 312 seconds, bounded only by Node's server.requestTimeout. One small write
- * bought five minutes of a socket on an endpoint with no rate limit.
- *
- * 30 seconds, not 5: a phone that has stalled for half a minute on a single
- * chunk has lost the connection, and a 3G hiccup is shorter than that.
- */
-export const UPLOAD_STALL_MS = 30_000;
-
 export const STORABLE_CONTENT_TYPES = ['image/jpeg', 'image/png'] as const;
 export type StorableContentType = (typeof STORABLE_CONTENT_TYPES)[number];
 
@@ -113,6 +113,31 @@ export type StorableContentType = (typeof STORABLE_CONTENT_TYPES)[number];
  * Returned as data rather than asserted here, because a module that throws at
  * import time takes the whole application down on a constant edit; the spec
  * asserts it.
+ *
+ * WHAT THIS DOES AND DOES NOT PROVE — stated because the function was presented
+ * as guaranteeing more than arithmetic can.
+ *
+ * It computes 721 - 1 = 720 and 30 * 24 = 720 and reports whether they are
+ * equal. That is an identity between two constants. It CANNOT see that the two
+ * intervals are measured from different anchors — media purge_at from the
+ * UPLOAD, the outbox backstop from the SEND — so it was never able to establish
+ * the property it was described as establishing, that "a media file outlives
+ * the message that points at it". An adversary pass measured that property
+ * FALSE with this check green throughout: a send was accepted against a media
+ * row whose purge_at had already passed (200/accepted, last_has_media true),
+ * the next sweep run unlinked the bytes, and the recipient got a 404.
+ *
+ * The anchors are no longer required to agree, and that is why the property now
+ * holds: SEND_MESSAGE carries `AND md.purge_at > NOW()`
+ * (conversations.sql.ts), so a doomed or expired original cannot be attached to
+ * a new message whatever clock doomed it, and the refusal is bad_media rather
+ * than a Sent bubble over deleted bytes. conversations.statements.spec.ts
+ * asserts it against a row in exactly that window (past purge_at, deleted_at
+ * still NULL) and the assertion goes red when the term is removed.
+ *
+ * So read this function as what it is: a guard that the two PUBLISHED NUMBERS
+ * stay in step, which is worth having. The guarantee about any individual file
+ * is the statement's, not this function's.
  */
 export function mediaRetentionMatchesTheSweep(): {
   mediaRetentionHours: number;
