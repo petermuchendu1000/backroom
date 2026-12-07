@@ -119,6 +119,21 @@ class WebRTCManager(
     private var hasOfferBeenCreated = false
     private var hasAnswerBeenCreated = false
 
+    // Incremented for every peer connection created here, and captured by that
+    // connection's observer. libwebrtc delivers observer callbacks on its own
+    // signalling thread, so a connection we have already replaced can still deliver a
+    // state change afterwards — the DISCONNECTED of a dead call landing on a live one.
+    // Comparing generations drops those instead of acting on them.
+    @Volatile
+    private var connectionGeneration = 0
+
+    // Set while WE are the ones closing the connection. peerConnection.close() delivers
+    // onIceConnectionChange(CLOSED) through the observer, and CLOSED has to mean "the
+    // peer is gone, this call is over" when it arrives by itself and nothing at all when
+    // we caused it. Nothing in the callback distinguishes the two.
+    @Volatile
+    private var isClosingDeliberately = false
+
     // Connection timeout job
     private var connectionTimeoutJob: kotlinx.coroutines.Job? = null
     private val CONNECTION_TIMEOUT_MS = 30000L // 30 seconds
@@ -317,6 +332,10 @@ class WebRTCManager(
         textOnly: Boolean = false
     ) {
         isTextOnly = textOnly
+        // A new connection: callbacks from any previous one are stale from here on, and
+        // this one's eventual close is not one we have asked for yet.
+        connectionGeneration++
+        isClosingDeliberately = false
         Log.d(TAG, "═══════════════════════════════════════════════════")
         Log.d(TAG, "🔌 createPeerConnection CALLED")
         Log.d(TAG, "   mode: ${if (textOnly) "TEXT (Quiet Mode — no microphone)" else "VOICE"}")
@@ -369,7 +388,7 @@ class WebRTCManager(
 
         peerConnection = peerConnectionFactory?.createPeerConnection(
             rtcConfig,
-            createPeerConnectionObserver()
+            createPeerConnectionObserver(connectionGeneration)
         )
 
         if (peerConnection == null) {
@@ -780,12 +799,18 @@ class WebRTCManager(
     }
 
     @Suppress("DEPRECATION")
-    private fun createPeerConnectionObserver() = object : PeerConnection.Observer {
+    private fun createPeerConnectionObserver(generation: Int) = object : PeerConnection.Observer {
         override fun onSignalingChange(state: PeerConnection.SignalingState?) {
             Log.d(TAG, "Signaling state: $state")
         }
 
         override fun onIceConnectionChange(state: PeerConnection.IceConnectionState?) {
+            if (generation != connectionGeneration) {
+                // A connection we have already replaced. Acting on this would apply a
+                // dead call's state to the live one that took its place.
+                Log.d(TAG, "ICE state $state from replaced connection gen=$generation (now $connectionGeneration) — ignored")
+                return
+            }
             Log.d(TAG, "═══════════════════════════════════════════════════")
             Log.d(TAG, "🔗 ICE connection state: $state")
             when (state) {
@@ -849,8 +874,19 @@ class WebRTCManager(
                     _state.value = WebRTCState.FAILED
                 }
                 PeerConnection.IceConnectionState.CLOSED -> {
-                    Log.d(TAG, "   🚫 ICE CLOSED")
-                    _state.value = WebRTCState.DISCONNECTED
+                    if (isClosingDeliberately) {
+                        // Our own close() delivered this. It sets IDLE itself; writing
+                        // FAILED here would race that and end a call the person hung up
+                        // themselves with "call failed".
+                        Log.d(TAG, "   🚫 ICE CLOSED — our own teardown, ignored")
+                    } else {
+                        // CLOSED is terminal: this connection will never carry traffic
+                        // again. It used to map to DISCONNECTED, which the screen shows
+                        // as "Reconnecting…" — forever, about something definitively
+                        // dead, because nothing escalates DISCONNECTED on its own.
+                        Log.w(TAG, "   🚫 ICE CLOSED by the remote end — terminal, not a blip")
+                        _state.value = WebRTCState.FAILED
+                    }
                 }
                 else -> {
                     Log.d(TAG, "   ICE state: $state")
@@ -1273,6 +1309,10 @@ class WebRTCManager(
     fun isSpeakerEnabled(): Boolean = audioManager?.isSpeakerphoneOn ?: false
 
     fun close() {
+        // Before anything is torn down: peerConnection.close() below delivers
+        // onIceConnectionChange(CLOSED), which is otherwise indistinguishable from the
+        // peer having vanished.
+        isClosingDeliberately = true
         Log.d(TAG, "═══════════════════════════════════════════════════")
         Log.d(TAG, "🛑 Closing WebRTC connection")
 

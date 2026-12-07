@@ -115,6 +115,9 @@ fun InCallScreen(
 ) {
     var remainingSeconds by remember { mutableIntStateOf(callInfo.durationMinutes * 60) }
     var elapsedSeconds by remember { mutableIntStateOf(0) }
+    // How long the call has been disconnected without recovering. Snapshot state like
+    // the other two clocks, so the banner re-renders as it climbs.
+    var outageSeconds by remember { mutableIntStateOf(0) }
     var showExitDialog by remember { mutableStateOf(false) }
 
     // Observe WebRTC state from CallManager
@@ -235,12 +238,26 @@ fun InCallScreen(
                 countsDown = countsDownNow,
                 elapsedSeconds = elapsedSeconds,
                 remainingSeconds = remainingSeconds,
+                outageSeconds = outageSeconds,
             )
             elapsedSeconds = tick.elapsedSeconds
             remainingSeconds = tick.remainingSeconds
+            outageSeconds = tick.outageSeconds
 
             if (tick.expired) {
                 Log.d("InCallScreen", "⏱️ Voice limit reached - ending call")
+                hasHandledCallEnd = true
+                CallManager.endCall()
+                onEndCall(elapsedSeconds)
+                return@LaunchedEffect
+            }
+
+            // The peer went away and the ICE stack never said FAILED, so nothing else
+            // was ever going to end this. A voice call used to be ended by its limit
+            // eventually; a chat is untimed, so it sat on "Reconnecting…" until the
+            // process died.
+            if (tick.abandoned) {
+                Log.w("InCallScreen", "📵 Outage reached ${tick.outageSeconds}s - the peer is gone, ending call")
                 hasHandledCallEnd = true
                 CallManager.endCall()
                 onEndCall(elapsedSeconds)
@@ -263,6 +280,7 @@ fun InCallScreen(
             QuietCallContent(
                 callInfo = callInfo,
                 callState = callState,
+                outageSeconds = outageSeconds,
                 onEndCall = {
                     CallManager.endCall()
                     onEndCall(elapsedSeconds)
@@ -286,7 +304,8 @@ fun InCallScreen(
                     exit = fadeOut()
                 ) {
                     ConnectionStatusBanner(
-                        isReconnecting = callState == CallState.RECONNECTING
+                        isReconnecting = callState == CallState.RECONNECTING,
+                        isDoubtful = CallClock.isOutageDoubtful(outageSeconds),
                     )
                 }
 
@@ -379,7 +398,7 @@ fun InCallScreen(
 @Composable
 // internal rather than private: QuietCallContent shows the same banner and the same
 // countdown, and a second copy of either would be a second place to fix.
-internal fun ConnectionStatusBanner(isReconnecting: Boolean) {
+internal fun ConnectionStatusBanner(isReconnecting: Boolean, isDoubtful: Boolean = false) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -396,7 +415,14 @@ internal fun ConnectionStatusBanner(isReconnecting: Boolean) {
         )
         Spacer(modifier = Modifier.width(8.dp))
         Text(
-            text = if (isReconnecting) "Reconnecting..." else "Connecting...",
+            // Past the consent ceiling, "Reconnecting..." is a claim we can no longer
+            // make: see CallClock.OUTAGE_DOUBT_SECONDS. We are still trying, so the
+            // spinner stays — we just stop implying it is about to succeed.
+            text = when {
+                isDoubtful -> "Still trying to reach them"
+                isReconnecting -> "Reconnecting..."
+                else -> "Connecting..."
+            },
             style = MaterialTheme.typography.bodyMedium,
             color = MaterialTheme.colorScheme.onSurfaceVariant
         )

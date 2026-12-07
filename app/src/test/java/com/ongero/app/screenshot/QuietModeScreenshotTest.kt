@@ -263,4 +263,28 @@ class QuietModeScreenshotTest {
         )
     }
 
+    // The same outage, one minute in. Past CallClock.OUTAGE_DOUBT_SECONDS the banner
+    // has to stop claiming it is reconnecting: the peer is most likely gone, and this
+    // chat is about to be ended by the outage rule rather than sit here forever.
+    // Compare against 08 above, which is the same screen at outageSeconds = 0.
+    @Test
+    fun quietCallOutageDoubtful() = shot("09-quiet-peer-gone", night = true) {
+        QuietCallContent(
+            callInfo = callInfo,
+            callState = CallState.RECONNECTING,
+            onEndCall = {},
+            onEmergencyExit = {},
+            outageSeconds = 60,
+            messages = transcript + ChatMessage(
+                id = 5,
+                text = "are you still there",
+                fromMe = true,
+                atMillis = 0,
+                delivered = false,
+            ),
+            remoteTyping = false,
+            chatReady = false,
+        )
+    }
+
 }

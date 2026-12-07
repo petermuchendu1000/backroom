@@ -66,6 +66,9 @@ fun QuietCallContent(
     callState: CallState,
     onEndCall: () -> Unit,
     onEmergencyExit: () -> Unit,
+    // How long the connection has been gone, so the banner can stop claiming it is
+    // reconnecting once that stops being true. Defaulted for previews and screenshots.
+    outageSeconds: Int = 0,
     // The conversation itself arrives as parameters, defaulted to the live
     // CallManager so the call site stays one argument list. Reading the singleton
     // inside the body instead would make this screen unrenderable anywhere but a
@@ -122,7 +125,10 @@ fun QuietCallContent(
 
         when (callState) {
             CallState.CONNECTING -> ConnectionStatusBanner(isReconnecting = false)
-            CallState.RECONNECTING -> ConnectionStatusBanner(isReconnecting = true)
+            CallState.RECONNECTING -> ConnectionStatusBanner(
+                isReconnecting = true,
+                isDoubtful = CallClock.isOutageDoubtful(outageSeconds),
+            )
             else -> Unit
         }
 
