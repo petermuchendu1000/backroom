@@ -37,12 +37,18 @@ data class ChatMessage(
     val atMillis: Long,
     val delivered: Boolean = true,
     /**
-     * D8: the SERVER refused this attachment — too large, not an image, malformed.
+     * D8: this attachment CANNOT BE SENT AS IT IS, and sending it again unchanged will
+     * not help.
      *
-     * Distinct from `delivered = false`, which means the transport did not carry it.
-     * The difference is what the person is offered next: a transport failure is worth
-     * tapping again, and a refusal is not, because the same bytes will be refused
-     * identically. Null for every message that is not a refused attachment.
+     * The main case is a server refusal — too large, not an image, malformed — and it
+     * is the one D8 was written about. It also covers a file that has gone from the
+     * phone between picking and sending, which is not the server's judgement but has
+     * the same consequence for the person: there is nothing to retry.
+     *
+     * Deliberately NOT "the server said no", because the field is read by the UI to
+     * decide whether to offer a tap target, and that decision turns on RETRYABILITY,
+     * not on who refused. Distinct from `delivered = false`, which means the transport
+     * did not carry it and tapping again is worth something.
      */
     val refusedReason: String? = null,
 ) {
