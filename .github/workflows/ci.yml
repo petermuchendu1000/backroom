@@ -157,7 +157,7 @@ jobs:
       # A floor, for the same reason the Go, rest-api and Android jobs carry one:
       # test-migrations.sh exits non-zero on any FAIL, but it exits 0 for a suite that
       # has quietly stopped running checks, so a green tick does not prove the suite
-      # ran. 81 PASS lines on this commit, counted by this same grep. Raise it in the
+      # ran. 145 PASS lines on this commit, counted by this same grep. Raise it in the
       # same commit that adds checks.
       #
       # pipefail is required: without it `tee` returns 0 and a real failure is
@@ -170,7 +170,7 @@ jobs:
           sh deploy/test-migrations.sh 2>&1 | tee "$log"
           passed=$(sed -e 's/\x1b\[[0-9;]*m//g' "$log" | grep -c '^  PASS')
           echo "migrations: $passed check(s) passed"
-          test "$passed" -ge 81
+          test "$passed" -ge 145
 
   rest-api:
     name: rest-api (NestJS)

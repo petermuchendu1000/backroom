@@ -994,6 +994,56 @@ else
 fi
 dropdb_ "$db"
 
+head_ "11. The published retention table still matches the schema"
+# Owner decision D3 traded data minimisation for one obligation: every retained
+# field is NAMED. docs/14_DATA_RETENTION.md is that naming, and it is generated
+# from the COMMENT on each column rather than written by hand, because a
+# hand-written list is accurate only until the next migration.
+#
+# So this case is the mechanism behind the promise. A new column with no
+# RETAINED:/EPHEMERAL: comment, or a comment whose wording moved without the
+# document being regenerated, turns the suite red here. Without it, the only
+# thing standing between an undisclosed field and a published privacy page is
+# somebody remembering.
+db=$(newdb)
+run_migrate "$db" "$REAL_MIGRATIONS"
+check "baseline run succeeds" "0" "$RC"
+
+if ! command -v python3 >/dev/null 2>&1; then
+  no "python3 is absent, so the retention table cannot be checked at all"
+else
+  # In an `if`, not bare: this file is `set -eu` (:17) and a non-zero exit here
+  # is the whole point of the case, so a bare call would kill the script and
+  # take the trailer with it.
+  set +e
+  RET_OUT=$(PGDATABASE="$db" python3 "$REPO/deploy/retention-table.py" --check 2>&1)
+  RET_RC=$?
+  set -e
+  if [ "$RET_RC" -eq 0 ]; then
+    ok "docs/14_DATA_RETENTION.md matches the schema"
+  else
+    no "the retention table is stale or a column is undocumented — $(printf '%s' "$RET_OUT" | tr '\n' ' ')"
+  fi
+
+  # And the generator must not be able to report success over an empty schema:
+  # a document that lists nothing would read as "we keep nothing", which is the
+  # most dangerous output this script has. Run it against a database with no
+  # conversation tables and require that it REFUSES.
+  empty=$(newdb)
+  set +e
+  EMPTY_OUT=$(PGDATABASE="$empty" python3 "$REPO/deploy/retention-table.py" 2>&1)
+  EMPTY_RC=$?
+  set -e
+  if [ "$EMPTY_RC" -ne 0 ]; then
+    ok "and it refuses to emit a table for a database with no conversation tables"
+  else
+    no "it produced a retention table from an empty schema, which would publish as \"we keep nothing\""
+  fi
+  contains "saying why, rather than emitting an empty document" "no columns found" "$EMPTY_OUT"
+  dropdb_ "$empty"
+fi
+dropdb_ "$db"
+
 # =====================================================================
 printf '\n\033[1m%d passed, %d failed\033[0m\n' "$pass" "$fail"
 [ "$fail" -eq 0 ] || exit 1
