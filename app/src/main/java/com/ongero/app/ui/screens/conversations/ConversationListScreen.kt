@@ -129,6 +129,12 @@ fun ConversationListScreen(
                         ConversationListCopy.ERROR_TITLE,
                         style = MaterialTheme.typography.titleMedium,
                         fontWeight = FontWeight.SemiBold,
+                        // Explicit, because the ambient content colour inside this Box
+                        // is not onSurface. Without it the heading rendered dark on a
+                        // dark background and was effectively invisible, while the
+                        // body underneath — which DOES set a colour — stayed legible.
+                        // Caught by looking at the screenshot, not by any test.
+                        color = MaterialTheme.colorScheme.onSurface,
                     )
                     Spacer(Modifier.height(8.dp))
                     Text(
@@ -148,6 +154,8 @@ fun ConversationListScreen(
                             ConversationListCopy.EMPTY_TITLE,
                             style = MaterialTheme.typography.titleMedium,
                             fontWeight = FontWeight.SemiBold,
+                            // See the note on ERROR_TITLE: same defect, same fix.
+                            color = MaterialTheme.colorScheme.onSurface,
                         )
                         Spacer(Modifier.height(8.dp))
                         Text(
