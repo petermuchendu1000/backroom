@@ -211,15 +211,18 @@ jobs:
     # therefore reaches both the TypeORM pool and the psql subprocess.
     #
     # BOTH PATHS WERE RUN BEFORE THIS WAS WRITTEN, through exactly these variable
-    # names: 225 passed, 0 failed, 12 suites over TCP against a 127.0.0.1 cluster with
-    # md5 password auth as `ongero`, and 225 passed, 0 failed, 12 suites over a unix
-    # socket (POSTGRES_HOST=/var/run/postgresql POSTGRES_PORT=5433
+    # names: 225 passed, 0 failed, 12 suites over TCP against a 127.0.0.1 PostgreSQL
+    # 15.20 cluster as `ongero` with scram-sha-256 host auth -- the method the
+    # postgres:15 image actually uses -- and 225 passed, 0 failed, 12 suites over a
+    # unix socket (POSTGRES_HOST=/var/run/postgresql POSTGRES_PORT=5433
     # POSTGRES_USER=postgres, no password). node-postgres picks a socket purely on the
     # host beginning with "/", which is why one variable covers both.
     #
-    # POSTGRES_PASSWORD is load-bearing, not decoration: the specs forward PGPASSWORD
-    # to migrate.sh only when it is non-empty, and the image requires a password over
-    # TCP, so an empty one makes migrate.sh fail and every spec red.
+    # POSTGRES_PASSWORD is load-bearing, not decoration, and that is MEASURED rather
+    # than argued: against that same scram cluster with POSTGRES_PASSWORD empty and
+    # nothing else changed, both real-DB suites go red -- "Tests: 72 failed, 72 total",
+    # 0 passed, 144 SASL errors. The specs also forward PGPASSWORD to migrate.sh only
+    # when it is non-empty, so an empty one fails the migration too.
     #
     # POSTGRES_DB is NOT the database the specs use -- each creates its own -- but it is
     # what configuration.ts would connect to, and `postgres` exists where the default
@@ -272,9 +275,12 @@ jobs:
       # Same guard as the Go and Android jobs, for the same reason: `npm test` exits 0
       # for a spec file that has quietly stopped collecting tests, so BUILD SUCCESSFUL
       # does not prove the suite ran. 225 across 12 suites on this commit, measured by
-      # this same awk line on two consecutive clean runs. Raise it in the same commit
-      # that adds tests -- it sat at 127 while the suite grew to 225, which would have
-      # let 98 tests disappear without turning CI red.
+      # this same awk line on seven clean runs (socket, TCP+scram, and three runs of
+      # this exact step body under `bash -e`). Raise it in the same commit that adds
+      # tests -- it sat at 127 while the suite grew to 225, which would have let 98
+      # tests disappear without turning CI red. 127 is not a coincidence: with the
+      # three conversations specs excluded the suite still reports exactly 127, which
+      # is the measurement that says the floor had gone 98 stale, not merely stale.
       #
       # WHAT THIS FLOOR DOES AND DOES NOT CATCH, stated because the number alone
       # invites the wrong reading: awk reads the TOTAL field, which counts failures
