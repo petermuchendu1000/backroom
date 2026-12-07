@@ -1,3 +1,5 @@
+import * as zlib from 'zlib';
+
 import { MAX_UPLOAD_BYTES, StorableContentType } from './media.constants';
 
 /**
@@ -149,9 +151,51 @@ export function sanitiseUpload(bytes: Buffer): SanitisedMedia {
 
 // ------------------------------------------------------------------- JPEG
 
-/** Markers that are dropped outright: every APPn, and the comment segment. */
-function isMetadataMarker(marker: number): boolean {
-  return (marker >= 0xe0 && marker <= 0xef) || marker === 0xfe;
+/**
+ * THE JPEG WHITELIST. A segment survives only if its marker is named here.
+ *
+ * THIS WAS A BLOCKLIST AND IT WAS WRONG. Until this commit the rule was
+ * `(marker >= 0xe0 && marker <= 0xef) || marker === 0xfe` — drop every APPn and
+ * COM, keep everything else — while the module header above claimed a whitelist
+ * and promised that "a container nobody here has heard of is dropped by
+ * default". It was not. MEASURED at the commit before this one, through a real
+ * upload over a real socket: a JPEG with three segments spliced in after SOI
+ * (0xF1 carrying `SECRET-CANARY-F1-GPS--1.2917,36.8219`, COM, and 0xDC) was
+ * stored with the 0xF1 and 0xDC payloads INTACT ON DISK and served back to the
+ * other member byte-for-byte; only the COM segment died. Markers 0xF0-0xFD
+ * (JPGn, "reserved for JPEG extensions") and 0xDC/0xDE/0xDF carry arbitrary
+ * length-prefixed payloads, so they were a covert channel for exactly the thing
+ * this module exists to remove — and a channel whose contents reports.service.ts
+ * then copies into a report_evidence row held 90 days and surviving Delete
+ * Account on both accounts under D7.
+ *
+ * So the rule is now the one the header always described: name what a decoder
+ * needs and drop the rest, including markers that do not exist yet.
+ *
+ *   0xC0-0xCF except 0xC8  SOF0..SOF15 (the frame headers), DHT (0xC4),
+ *                          DAC (0xCC). 0xC8 is "JPG", reserved and unused, so
+ *                          it is dropped like any other unknown.
+ *   0xDB                   DQT, the quantisation tables.
+ *   0xDD                   DRI, the restart interval.
+ *   0xDA                   SOS, and the entropy-coded scan after it.
+ *
+ * SOI (0xD8) and EOI (0xD9) are handled by the walker itself, and the
+ * standalone markers TEM/RSTn carry no segment to copy.
+ *
+ * COST, STATED, AND IT IS WIDER THAN THE OLD RULE'S. On top of the ICC and
+ * Adobe losses the header already records, this now also drops DNL (0xDC) and
+ * the hierarchical-mode DHP/EXP (0xDE/0xDF). DNL supplies the line count for a
+ * frame whose SOF declared height 0, and hierarchical JPEG is a mode no phone
+ * camera emits; a file that genuinely depended on either will be refused as
+ * malformed rather than silently mangled, because the SOF/SOS requirement below
+ * is checked after the rebuild. That is the correct direction for this product:
+ * a refusal the person can see beats a coordinate they cannot.
+ */
+function isStructuralMarker(marker: number): boolean {
+  if (marker >= 0xc0 && marker <= 0xcf) {
+    return marker !== 0xc8;
+  }
+  return marker === 0xdb || marker === 0xdd || marker === 0xda;
 }
 
 /**
@@ -180,6 +224,10 @@ export function stripJpeg(bytes: Buffer): Buffer {
   }
   out.push(Buffer.from([0xff, 0xd8]));
 
+  // A frame header and a scan must both survive the rebuild, or there are no
+  // pixels in what we would store. See the EOI branch below.
+  let sawFrame = false;
+  let sawScan = false;
   let i = 2;
   for (;;) {
     if (i >= n) {
@@ -199,6 +247,18 @@ export function stripJpeg(bytes: Buffer): Buffer {
     i++;
 
     if (marker === 0xd9) {
+      // A JPEG WITH NO PIXELS IS NOT AN IMAGE, and before this commit it was
+      // storable: MEASURED, `SOI + one 0xF1 segment of 1160 bytes + EOI`
+      // returned 201 with contentType image/jpeg and byteSize 1168, so the
+      // endpoint was arbitrary file hosting for anyone holding a token. stripPng
+      // has required IHDR and IDAT since it was written (see sawIdat below);
+      // this is the same requirement on the same grounds.
+      if (!sawFrame || !sawScan) {
+        throw new MediaRefusal(
+          'malformed_image',
+          'JPEG carries no frame or no scan',
+        );
+      }
       out.push(Buffer.from([0xff, 0xd9]));
       return Buffer.concat(out);
     }
@@ -215,7 +275,13 @@ export function stripJpeg(bytes: Buffer): Buffer {
     if (length < 2 || i + length > n) {
       throw new MediaRefusal('malformed_image', 'JPEG segment length is wrong');
     }
-    if (!isMetadataMarker(marker)) {
+    if (isStructuralMarker(marker)) {
+      if (marker >= 0xc0 && marker <= 0xcf && marker !== 0xc4 && marker !== 0xcc) {
+        sawFrame = true;
+      }
+      if (marker === 0xda) {
+        sawScan = true;
+      }
       out.push(Buffer.from([0xff, marker]));
       out.push(bytes.subarray(i, i + length));
     }
@@ -308,6 +374,7 @@ export function stripPng(bytes: Buffer): Buffer {
   let i = 8;
   let sawIhdr = false;
   let sawIdat = false;
+  const idat: Buffer[] = [];
 
   for (;;) {
     if (i + 12 > n) {
@@ -338,7 +405,10 @@ export function stripPng(bytes: Buffer): Buffer {
     if (type === 'IDAT') {
       sawIdat = true;
     }
-    if (PNG_KEEP.has(type)) {
+    if (type === 'IDAT') {
+      // Held back rather than copied: the whole zlib stream is rebuilt below.
+      idat.push(bytes.subarray(i + 8, i + 8 + length));
+    } else if (PNG_KEEP.has(type)) {
       out.push(bytes.subarray(i, end));
     }
     i = end;
@@ -346,7 +416,67 @@ export function stripPng(bytes: Buffer): Buffer {
       if (!sawIdat) {
         throw new MediaRefusal('malformed_image', 'PNG carries no image data');
       }
+      // The rebuilt IDAT goes in front of IEND, which is the last thing out.
+      const iend = out.pop()!;
+      out.push(chunk('IDAT', deflateStreamOnly(Buffer.concat(idat))), iend);
       return Buffer.concat(out);
     }
   }
+}
+
+/** Serialise one PNG chunk: length, type, payload, CRC32 over type+payload. */
+function chunk(type: string, payload: Buffer): Buffer {
+  const head = Buffer.alloc(8);
+  head.writeUInt32BE(payload.length, 0);
+  head.write(type, 4, 'latin1');
+  const body = Buffer.concat([head.subarray(4, 8), payload]);
+  const crc = Buffer.alloc(4);
+  crc.writeUInt32BE(crc32(body), 0);
+  return Buffer.concat([head, payload, crc]);
+}
+
+/**
+ * Return the prefix of a PNG's concatenated IDAT payloads that the zlib stream
+ * ACTUALLY OCCUPIES, dropping anything after it.
+ *
+ * WHY THIS EXISTS. The chunk whitelist above is real — eXIf, tEXt and a
+ * post-IEND trailer all die — but until this commit a whitelisted chunk was
+ * copied verbatim after only its CRC was checked, and a zlib stream ignores
+ * trailing bytes. MEASURED through a real upload: a Pillow-produced PNG whose
+ * IDAT payload had `CANARY-INSIDE-IDAT-GPS--1.2917,36.8219` appended and its
+ * CRC recomputed was stored with the canary INTACT ON DISK and still decoded
+ * cleanly, while the module's own header promised the output "carries no
+ * metadata container". A chunk whitelist cannot bound the CONTENTS of a chunk
+ * it keeps, so the bound has to come from the format inside it.
+ *
+ * NOTE WHAT THIS DOES *NOT* DO. It does not decode, re-encode or recompress:
+ * `engine.bytesWritten` is the count of INPUT bytes the inflater consumed, so
+ * the surviving prefix is the original compressed bytes unchanged and the
+ * pixels remain provably the pixels that arrived. Only bytes outside the
+ * deflate stream are lost, and by construction no decoder was reading those.
+ *
+ * COST, STATED: the rebuild emits ONE IDAT chunk where the input may have had
+ * many, so a PNG's chunk layout is not preserved (its pixels are). A stream
+ * zlib refuses outright is a refusal rather than a stored file, which is the
+ * same direction as the CRC check above.
+ */
+function deflateStreamOnly(idat: Buffer): Buffer {
+  if (idat.length === 0) {
+    throw new MediaRefusal('malformed_image', 'PNG image data is empty');
+  }
+  let consumed: number;
+  try {
+    const result = zlib.inflateSync(idat, { info: true }) as unknown as {
+      engine: { bytesWritten: number };
+    };
+    consumed = result.engine.bytesWritten;
+  } catch {
+    throw new MediaRefusal('malformed_image', 'PNG image data does not inflate');
+  }
+  if (!Number.isInteger(consumed) || consumed <= 0 || consumed > idat.length) {
+    // Defensive: if the engine ever stops reporting a usable count, refuse
+    // rather than fall back to copying the padding we are here to remove.
+    throw new MediaRefusal('malformed_image', 'PNG image data is not bounded');
+  }
+  return idat.subarray(0, consumed);
 }

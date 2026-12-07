@@ -74,6 +74,35 @@ SELECT EXISTS (SELECT 1 FROM member)  AS is_member,
  * `deleted_at IS NULL` is the third: once the sweep has unlinked the bytes the
  * row is a tombstone, and serving from it would be a guaranteed ENOENT.
  */
+/**
+ * IS THE CALLER A MEMBER? $1 conversation, $2 caller. One row, always.
+ *
+ * A CHEAP PROBE RUN FIRST, NOT A REPLACEMENT FOR THE GATE. INSERT_MEDIA's
+ * `FROM member` is still the authoritative authorisation and is still the only
+ * thing that decides whether a row appears — there is deliberately no ordering
+ * in which that can be skipped. This statement exists because of WHAT HAPPENED
+ * BEFORE IT, which was measured: store() read and buffered the whole body, ran
+ * the full JPEG/PNG structural rebuild, and created
+ * `<media.root>/users/<callerId>/` BEFORE the INSERT decided the caller was not
+ * a member. So any authenticated account could make the server buffer 5 MiB, do
+ * the CPU work and leave a directory under the media root for any conversation
+ * id it liked, and be told 403 at no cost to itself — on an endpoint with no
+ * rate limit. MEASURED: a non-member upload returned 403 with 0 rows and 0
+ * files, and `users/` gained `eeeeeeee-0000-0000-0000-00000000000e`, an account
+ * that is a member of no conversation and stored nothing.
+ *
+ * Refusing here makes a membership refusal the CHEAPEST request on the endpoint
+ * instead of the most expensive one.
+ */
+export const CALLER_IS_MEMBER = `
+SELECT EXISTS (
+         SELECT 1
+           FROM conversation_members
+          WHERE conversation_id = $1::uuid
+            AND user_id         = $2::uuid
+       ) AS is_member
+`;
+
 export const FIND_MEDIA_FOR_MEMBER = `
 WITH member AS (
     SELECT 1 AS ok

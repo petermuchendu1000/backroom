@@ -1,7 +1,8 @@
-import { NestFactory } from '@nestjs/core';
+import { HttpAdapterHost, NestFactory } from '@nestjs/core';
 import { ValidationPipe } from '@nestjs/common';
 import { SwaggerModule, DocumentBuilder } from '@nestjs/swagger';
 import { AppModule } from './app.module';
+import { MediaRefusalFilter } from './modules/media/media.refusal.filter';
 
 async function bootstrap() {
   // rawBody gives controllers req.rawBody, the bytes exactly as received. The
@@ -19,6 +20,13 @@ async function bootstrap() {
     methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE'],
     credentials: true,
   });
+
+  // Make every 4xx on the media upload route carry a verdict, including the
+  // ones body-parser raises before routing happens. See the filter: it is a
+  // no-op for every other route, for every 5xx, and for refusals the module
+  // already tagged. It has to be global because a controller-scoped filter is
+  // never in scope for an exception thrown ahead of routing.
+  app.useGlobalFilters(new MediaRefusalFilter(app.get(HttpAdapterHost).httpAdapter));
 
   // Validation
   app.useGlobalPipes(

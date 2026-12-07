@@ -37,6 +37,7 @@ import {
 import {
   ID2,
   MediaRow,
+  entriesUnder,
   filesUnder,
   makeMediaRoot,
   mediaRows,
@@ -346,6 +347,14 @@ describe('chat media upload and serving', () => {
       // The membership test is inside the INSERT's WHERE clause, so there is
       // no ordering in which a row appears and is then disowned.
       expect(await filesUnder(mediaRoot)).toEqual([]);
+      // AND NOTHING ELSE EITHER, WHICH IS WHY entriesUnder EXISTS. This test
+      // was green for its whole life over an implementation that read and
+      // buffered the body, ran the full structural rebuild and then created
+      // `<root>/users/<stranger_uuid>/` before the INSERT refused — because
+      // filesUnder() lists regular files and a directory is not one. A refusal
+      // must be the CHEAPEST request on this endpoint, not the most expensive,
+      // so the assertion is now on every entry.
+      expect(await entriesUnder(mediaRoot)).toEqual([]);
     });
   });
 

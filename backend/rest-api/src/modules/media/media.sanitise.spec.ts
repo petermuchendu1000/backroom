@@ -132,10 +132,20 @@ describe('stripping a JPEG', () => {
     expect(after.length).toBeLessThan(before.length);
   });
 
-  it('drops every APPn and COM segment, not only APP1', () => {
+  it('drops every APPn and COM segment, AND every marker outside the whitelist', () => {
     const base = stripJpeg(jpegWithGps());
     // Rebuild with an APP2 (ICC), an APP13 (IPTC) and a COM spliced in after
     // SOI. A blocklist tuned to EXIF would let all three through.
+    //
+    // AND THEN THE TWO THAT MATTER MORE. For as long as this test existed it
+    // spliced 0xE2, 0xED and 0xFE only — every one of them inside the old
+    // `(marker >= 0xe0 && marker <= 0xef) || marker === 0xfe` blocklist — so it
+    // could not fail for the property the module header claims, that "a
+    // container nobody here has heard of is dropped by default". It was not:
+    // 0xF1 (JPGn, reserved for extensions) and 0xDC (DNL) carried arbitrary
+    // length-prefixed payloads straight through, measured end to end as
+    // surviving on disk and being served back to the other member. They are
+    // spliced here so a return to a blocklist turns this red.
     const seg = (marker: number, payload: Buffer): Buffer =>
       Buffer.concat([
         Buffer.from([0xff, marker]),
@@ -151,12 +161,27 @@ describe('stripping a JPEG', () => {
       seg(0xe2, Buffer.from('ICC_PROFILE\0secret-colour')),
       seg(0xed, Buffer.from('Photoshop 3.0\0an author name')),
       seg(0xfe, Buffer.from('taken at -1.29,36.82 on a Pixel')),
+      seg(0xf1, Buffer.from('JPGn-SMUGGLED-GPS--1.2917,36.8219')),
+      seg(0xdc, Buffer.from('DNL-SMUGGLED-DEVICE-ID-Pixel-7a')),
       base.subarray(2),
     ]);
+    // The fixture must really carry all five, or the assertions below prove
+    // nothing about what was dropped.
+    for (const canary of [
+      'ICC_PROFILE',
+      'an author name',
+      '-1.29,36.82',
+      'JPGn-SMUGGLED-GPS',
+      'DNL-SMUGGLED-DEVICE-ID',
+    ]) {
+      expect(hostile.includes(Buffer.from(canary))).toBe(true);
+    }
     const after = stripJpeg(hostile);
     expect(after.includes(Buffer.from('ICC_PROFILE'))).toBe(false);
     expect(after.includes(Buffer.from('an author name'))).toBe(false);
     expect(after.includes(Buffer.from('-1.29,36.82'))).toBe(false);
+    expect(after.includes(Buffer.from('JPGn-SMUGGLED-GPS'))).toBe(false);
+    expect(after.includes(Buffer.from('DNL-SMUGGLED-DEVICE-ID'))).toBe(false);
     expect(after.equals(base)).toBe(true);
   });
 

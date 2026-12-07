@@ -6,6 +6,7 @@ import {
   ValidationPipe,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
+import { PassportModule } from '@nestjs/passport';
 import { Test } from '@nestjs/testing';
 import { readFileSync } from 'fs';
 import { join } from 'path';
@@ -17,7 +18,10 @@ import { DataSource } from 'typeorm';
 const request: any = require('supertest');
 
 import { AppModule } from '../../app.module';
+import configuration from '../../config/configuration';
+import { AuthService } from '../auth/auth.service';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
+import { JwtStrategy } from '../auth/strategies/jwt.strategy';
 import { ReportsController } from './reports.controller';
 import { ReportsModule } from './reports.module';
 import { ReportsService } from './reports.service';
@@ -184,6 +188,64 @@ describe('reports route manifest', () => {
   it('the handler is behind JwtAuthGuard', () => {
     const guards = Reflect.getMetadata('__guards__', ReportsController) as unknown[];
     expect(guards).toContain(JwtAuthGuard);
+  });
+
+  /**
+   * AND THE GUARD ACTUALLY REFUSES, WHICH THE ASSERTION ABOVE CANNOT SHOW.
+   *
+   * The metadata test reads `__guards__` and nothing else, and buildApp() above
+   * overrides JwtAuthGuard with a pass-through for every one of this file's HTTP
+   * tests. So before this test NOTHING in the reports module could fail if the guard
+   * stopped rejecting: the decorator could be present and inert, or the guard's
+   * canActivate could `return true`, and the suite would be green. It was not a test
+   * that survived a mutant — it was a test with no mutant that could reach it.
+   *
+   * This builds a SECOND app with the guard NOT overridden, the real passport strategy
+   * registered against the real secret, and an AuthService stub standing in for the
+   * users table. A request with no Authorization header must be 401.
+   *
+   * THE 404 ASSERTION IS THE OTHER HALF. An unregistered controller answers 404 to
+   * everything, which would look just as "rejected" as a 401 — so asserting NOT 404 is
+   * what makes this a proof about the guard rather than about routing.
+   */
+  it('and a request with no token is refused 401 by the REAL guard, not 404', async () => {
+    const moduleRef = await Test.createTestingModule({
+      imports: [
+        StubGlobalsModule,
+        PassportModule.register({ defaultStrategy: 'jwt' }),
+        ReportsModule,
+      ],
+      providers: [
+        JwtStrategy,
+        {
+          provide: AuthService,
+          useValue: { validateUser: async () => ({ id: CALLER, isSuspended: false }) },
+        },
+        // JwtStrategy reads jwt.secret through ConfigService, and StubGlobalsModule's
+        // stub returns undefined for everything. passport-jwt throws at construction
+        // without a secret, so this one is real.
+        { provide: ConfigService, useValue: { get: () => configuration().jwt.secret } },
+      ],
+    })
+      .overrideProvider(ReportsService)
+      .useValue(stubService)
+      .compile();
+
+    const guarded = moduleRef.createNestApplication();
+    guarded.setGlobalPrefix(prefix);
+    await guarded.init();
+    try {
+      const res = await request(guarded.getHttpServer())
+        .post(`/${prefix}/reports`)
+        .send({ conversationId: CONV, reason: 'abuse' });
+      expect(res.status).not.toBe(404);
+      expect(res.status).toBe(401);
+      // And the service was never reached, so nothing was written on the way to the
+      // refusal.
+      expect(stubService.file).not.toHaveBeenCalled();
+    } finally {
+      await guarded.close();
+    }
   });
 
   it('the reporter comes from the token, never from the body', async () => {

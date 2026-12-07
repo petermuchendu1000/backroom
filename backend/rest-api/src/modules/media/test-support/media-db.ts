@@ -106,6 +106,34 @@ export async function makeMediaRoot(): Promise<string> {
   return fs.mkdtemp(path.join(os.tmpdir(), 'media-spec-root-'));
 }
 
+/**
+ * Every entry under a directory, DIRECTORIES INCLUDED, relative and sorted.
+ *
+ * filesUnder() below deliberately lists regular files only, which is right for
+ * "were any bytes stored". It is WRONG for "was anything written", and the
+ * difference hid a real finding: `refuses an upload from someone who is not a
+ * member, and writes nothing` was green for as long as it existed over an
+ * implementation that created `<root>/users/<caller_uuid>/` on EVERY refused
+ * upload, because the only assertion was `filesUnder(root) === []` and a
+ * directory is not a file. A test whose title says "writes nothing" has to be
+ * able to see a directory.
+ */
+export async function entriesUnder(root: string): Promise<string[]> {
+  const out: string[] = [];
+  const walk = async (dir: string, prefix: string): Promise<void> => {
+    const entries = await fs.readdir(dir, { withFileTypes: true });
+    for (const entry of entries) {
+      const rel = prefix ? `${prefix}/${entry.name}` : entry.name;
+      out.push(entry.isDirectory() ? `${rel}/` : rel);
+      if (entry.isDirectory()) {
+        await walk(path.join(dir, entry.name), rel);
+      }
+    }
+  };
+  await walk(root, '');
+  return out.sort();
+}
+
 /** Every regular file under a directory, as paths relative to it. Sorted. */
 export async function filesUnder(root: string): Promise<string[]> {
   const out: string[] = [];

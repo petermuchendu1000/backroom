@@ -22,8 +22,13 @@ import {
   MAX_UPLOAD_BYTES,
   MEDIA_RETENTION_INTERVAL,
   StorableContentType,
+  UPLOAD_STALL_MS,
 } from './media.constants';
-import { FIND_MEDIA_FOR_MEMBER, INSERT_MEDIA } from './media.sql';
+import {
+  CALLER_IS_MEMBER,
+  FIND_MEDIA_FOR_MEMBER,
+  INSERT_MEDIA,
+} from './media.sql';
 import { MediaRefusal, sanitiseUpload } from './media.sanitise';
 
 /** A uuid, for building the one path component that is not generated here. */
@@ -167,6 +172,20 @@ export class MediaService {
       throw new InternalServerErrorException('caller id is not a uuid');
     }
 
+    // MEMBERSHIP FIRST, SO A REFUSAL COSTS NOTHING. See CALLER_IS_MEMBER for
+    // what this is and, more importantly, what it is not: INSERT_MEDIA's
+    // `FROM member` below is still the gate, and this probe cannot be the only
+    // check because between the two a membership could change. What it does is
+    // stop a non-member buying a 5 MiB buffer, a full structural rebuild and a
+    // directory under the media root for the price of one request.
+    const [probe] = await this.db.query(CALLER_IS_MEMBER, [
+      conversationId,
+      callerId,
+    ]);
+    if (!probe?.is_member) {
+      throw new ForbiddenException('Not a member of that conversation');
+    }
+
     const bytes = await this.readCapped(req);
     const clean = sanitiseUpload(bytes);
 
@@ -302,6 +321,47 @@ export class MediaService {
    * (unpipe, pause, raise) for the same reason.
    */
   private readCapped(req: IncomingMessage): Promise<Buffer> {
+    // THE DECLARED CONTENT-TYPE IS REFUSED, NOT IGNORED, AND THAT IS A FIX.
+    //
+    // Nest's express adapter registers body-parser GLOBALLY ahead of every
+    // route (registerParserMiddleware; the live stack is `query, expressInit,
+    // jsonParser, urlencodedParser, bound dispatch`). Those parsers CONSUME the
+    // request stream whenever the declared type matches, so by the time this
+    // method ran, 'end' had already fired — and the listeners below were
+    // attached to a stream that was over. The promise never settled, no
+    // response was ever written, and requestTimeout could not save it because
+    // the request was COMPLETE and that timer was already cleared.
+    //
+    // MEASURED at the commit before this one, against the real app over real
+    // sockets: `Content-Type: application/json` with body `{}`, and
+    // `application/x-www-form-urlencoded` with `a=1` or with JPEG bytes, each
+    // returned NO RESPONSE WITHIN DEADLINE at 12s; an adversary pass watched
+    // one such request for 400 seconds with the socket still open. ~70 bytes
+    // bought a socket, an Express req/res pair and a pending promise for ever,
+    // and there is no rate limit on this endpoint. The accidental path mattered
+    // more than the malicious one: `curl -X POST --data-binary @photo.jpg`
+    // sends urlencoded BY DEFAULT, so the single most likely operator command
+    // was an unkillable request.
+    //
+    // The module's own contract already says the body is raw bytes and nothing
+    // else, so requiring the header to say so costs a real client nothing and
+    // turns every one of those hangs into a 415 carrying a verdict. An ABSENT
+    // Content-Type stays acceptable: no parser claims it, it was measured
+    // working (201), and node:http clients that stream bytes often omit it.
+    const declaredType = req.headers['content-type'];
+    if (declaredType !== undefined) {
+      const bare = declaredType.split(';')[0].trim().toLowerCase();
+      if (bare !== 'application/octet-stream') {
+        return Promise.reject(
+          new MediaRefusal(
+            'unsupported_type',
+            `Content-Type must be application/octet-stream or absent`,
+            'declared',
+          ),
+        );
+      }
+    }
+
     const declared = Number(req.headers['content-length']);
     if (Number.isFinite(declared) && declared > MAX_UPLOAD_BYTES) {
       return Promise.reject(
@@ -313,19 +373,97 @@ export class MediaService {
       );
     }
 
+    // BELT AND BRACES FOR THE SAME CLASS OF BUG. The check above closes every
+    // declared type that a parser claims TODAY. This closes the shape itself:
+    // if the stream has already been READ TO ITS END when we get here, waiting
+    // for 'end' waits for an event that has fired, so never wait. main.ts
+    // passes `rawBody: true`, which makes the adapter keep the original bytes,
+    // so when they are there they are used and when they are not this is a
+    // refusal the client can render — never a hang.
+    //
+    // THE TEST IS `readableEnded` AND IT MUST NOT BE `complete`. This was
+    // written as `req.complete || req.readableEnded` first and it broke every
+    // legitimate upload — MEASURED: a correct octet-stream upload logged
+    // `complete=true readableEnded=false rawBodyIsBuffer=false` and was refused
+    // 400 'aborted'. `req.complete` means the whole HTTP message has been
+    // RECEIVED AND PARSED off the socket, which for a small body is true long
+    // before anybody reads it (the async JWT guard's database round trip is
+    // more than enough time); the bytes are then sitting unread in a paused
+    // stream and reading them works perfectly. `readableEnded` is the one that
+    // means 'end' has actually been emitted, i.e. someone else drained it.
+    if (req.readableEnded) {
+      const raw = (req as unknown as { rawBody?: unknown }).rawBody;
+      if (Buffer.isBuffer(raw)) {
+        if (raw.length > MAX_UPLOAD_BYTES) {
+          return Promise.reject(
+            new MediaRefusal(
+              'too_large',
+              `sent more than ${MAX_UPLOAD_BYTES} bytes`,
+              'stream',
+            ),
+          );
+        }
+        return Promise.resolve(raw);
+      }
+      return Promise.reject(
+        new MediaRefusal(
+          'aborted',
+          'the request body was consumed before it reached this handler',
+          'stream',
+        ),
+      );
+    }
+
     return new Promise<Buffer>((resolve, reject) => {
       const chunks: Buffer[] = [];
       let total = 0;
       let settled = false;
+      // A STALLED UPLOAD IS BOUNDED HERE, NOT BY server.requestTimeout.
+      //
+      // MEASURED before this commit: declaring `Content-Length: 5242880` and
+      // writing 846 bytes without ever ending the body held the socket for
+      // 312 SECONDS — one small write bought five minutes of a socket plus
+      // whatever had been buffered, on an endpoint with no rate limit. The
+      // ceiling was enforced while reading, as the constants file claims, but
+      // only against bytes that ARRIVE; a client that lies UPWARD and then
+      // stops sending was bounded by nothing in this module.
+      //
+      // The timer is reset by every chunk, so it bounds SILENCE and not the
+      // transfer: a genuinely slow phone on a bad Kenyan mobile link keeps its
+      // upload alive as long as it is making progress, which is the condition
+      // this product actually has to tolerate. A stall becomes a 4xx carrying a
+      // verdict, in bounded time, instead of a socket held open for minutes.
+      let timer: NodeJS.Timeout;
       const settle = (fn: () => void): void => {
         if (settled) {
           return;
         }
         settled = true;
+        clearTimeout(timer);
         fn();
+      };
+      const armStallTimer = (): void => {
+        clearTimeout(timer);
+        timer = setTimeout(() => {
+          req.removeListener('data', onData);
+          req.pause();
+          settle(() =>
+            reject(
+              new MediaRefusal(
+                'aborted',
+                `no body progress for ${UPLOAD_STALL_MS}ms`,
+                'stream',
+              ),
+            ),
+          );
+        }, UPLOAD_STALL_MS);
+        // The read is the only thing this timer guards, so it must never be
+        // the reason the process stays alive.
+        timer.unref?.();
       };
 
       const onData = (chunk: Buffer): void => {
+        armStallTimer();
         total += chunk.length;
         if (total > MAX_UPLOAD_BYTES) {
           req.removeListener('data', onData);
@@ -345,6 +483,7 @@ export class MediaService {
         chunks.push(chunk);
       };
 
+      armStallTimer();
       req.on('data', onData);
       req.on('end', () =>
         settle(() => resolve(Buffer.concat(chunks, total))),

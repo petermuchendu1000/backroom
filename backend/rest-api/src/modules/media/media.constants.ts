@@ -79,6 +79,25 @@ export const MEDIA_RETENTION_INTERVAL = `${MEDIA_RETENTION_DAYS} days`;
  * writes satisfies the CHECK. Widening it later means writing the MP4 rebuild
  * first, not relaxing this list.
  */
+/**
+ * How long the upload read will wait with NO BODY PROGRESS before refusing.
+ *
+ * NOT a limit on how long an upload may take — the timer is reset by every
+ * chunk that arrives (media.service.ts readCapped), so it bounds SILENCE. That
+ * distinction is the whole design: this product's users are on mobile data in
+ * Kenya, and a slow upload must not be killed for being slow. What must be
+ * killed is a client that declares a length and then stops sending.
+ *
+ * WHY IT EXISTS AT ALL, MEASURED: before it, declaring `Content-Length:
+ * 5242880` and writing 846 bytes without ending the body held the socket for
+ * 312 seconds, bounded only by Node's server.requestTimeout. One small write
+ * bought five minutes of a socket on an endpoint with no rate limit.
+ *
+ * 30 seconds, not 5: a phone that has stalled for half a minute on a single
+ * chunk has lost the connection, and a 3G hiccup is shorter than that.
+ */
+export const UPLOAD_STALL_MS = 30_000;
+
 export const STORABLE_CONTENT_TYPES = ['image/jpeg', 'image/png'] as const;
 export type StorableContentType = (typeof STORABLE_CONTENT_TYPES)[number];
 
