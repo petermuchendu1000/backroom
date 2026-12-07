@@ -49,6 +49,7 @@ import androidx.compose.ui.unit.dp
 import com.ongero.app.data.chat.ChatCodec
 import com.ongero.app.data.network.CallManager
 import com.ongero.app.data.network.ChatMessage
+import com.ongero.app.data.network.Delivery
 
 /**
  * Quiet Mode: the in-call screen for a typed conversation.
@@ -358,7 +359,10 @@ fun QuietCallContent(
 @Composable
 private fun MessageBubble(message: ChatMessage, onRetry: () -> Unit) {
     val mine = message.fromMe
-    val canRetry = mine && !message.delivered
+    // D8: a REFUSED attachment is not retryable. The server looked at the bytes and
+    // said no, so the same file will be refused identically, and a tap target here
+    // would be a lie with a button on it. Only a transport failure is worth tapping.
+    val canRetry = mine && message.delivery == Delivery.NOT_SENT
 
     Row(
         modifier = Modifier.fillMaxWidth(),
@@ -402,16 +406,45 @@ private fun MessageBubble(message: ChatMessage, onRetry: () -> Unit) {
                 )
             }
 
-            // A message the channel refused says so. Showing it as sent would let
+            // A message that did not arrive says so. Showing it as sent would let
             // someone believe they had said the hardest thing they had to say.
-            if (canRetry) {
-                Text(
+            //
+            // Three states, three sentences. The refusal names the photo rather than
+            // the message, and does NOT say "try again": D8 chose to make the refusal
+            // visible, and a visible refusal that invites the same file back is worse
+            // than silence, because the person tries twice and learns nothing.
+            when (message.delivery) {
+                Delivery.NOT_SENT -> Text(
                     text = "Not sent — tap and try again",
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.error,
                     modifier = Modifier.padding(top = 2.dp, end = 4.dp),
                 )
+
+                Delivery.REFUSED -> Text(
+                    text = QuietChatCopy.photoRefused(message.refusedReason),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.error,
+                    modifier = Modifier.padding(top = 2.dp, end = 4.dp),
+                )
+
+                Delivery.SENT -> Unit
             }
         }
     }
+}
+
+/** The chat's own words, asserted in tests rather than only rendered. */
+object QuietChatCopy {
+    /**
+     * What a refused photo says.
+     *
+     * The server's reason is used when it gave one — "too large", "not a photo we can
+     * send" — because a specific reason is actionable and a generic one is not. It
+     * never ends in "try again": the bytes were judged, and sending them back changes
+     * nothing. D8 made this refusal visible on purpose; making it visible AND useless
+     * would have been worse than leaving it silent.
+     */
+    fun photoRefused(reason: String?): String =
+        if (reason.isNullOrBlank()) "Photo could not be sent" else "Photo could not be sent — $reason"
 }

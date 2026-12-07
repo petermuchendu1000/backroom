@@ -36,7 +36,49 @@ data class ChatMessage(
     val fromMe: Boolean,
     val atMillis: Long,
     val delivered: Boolean = true,
-)
+    /**
+     * D8: the SERVER refused this attachment — too large, not an image, malformed.
+     *
+     * Distinct from `delivered = false`, which means the transport did not carry it.
+     * The difference is what the person is offered next: a transport failure is worth
+     * tapping again, and a refusal is not, because the same bytes will be refused
+     * identically. Null for every message that is not a refused attachment.
+     */
+    val refusedReason: String? = null,
+) {
+    init {
+        // The fourth state is meaningless and this is where it stops being
+        // representable: a message cannot both have arrived and have been refused.
+        // Two independent booleans would have allowed it, and the UI would have had
+        // to pick a winner silently.
+        require(!(delivered && refusedReason != null)) {
+            "a delivered message cannot also carry a refusal: $refusedReason"
+        }
+    }
+
+    /** The three states the UI actually draws. */
+    val delivery: Delivery
+        get() = when {
+            refusedReason != null -> Delivery.REFUSED
+            delivered -> Delivery.SENT
+            else -> Delivery.NOT_SENT
+        }
+}
+
+/** What happened to a message, as one value rather than a pair of flags. */
+enum class Delivery {
+    /** On the wire and acknowledged. */
+    SENT,
+
+    /** The transport did not carry it. Tapping again is worth something. */
+    NOT_SENT,
+
+    /**
+     * D8. The server looked at the bytes and said no. Tapping again is NOT worth
+     * anything, and offering a retry here would be a lie with a button on it.
+     */
+    REFUSED,
+}
 
 /**
  * Call Manager - Singleton that manages the signaling client and call state
