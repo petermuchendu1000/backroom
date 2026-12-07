@@ -22,8 +22,11 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.CallEnd
+import androidx.compose.material.icons.outlined.Call
 import androidx.compose.material.icons.outlined.Warning
 import androidx.compose.material3.Icon
+import androidx.compose.material3.Button
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.MaterialTheme
@@ -69,6 +72,14 @@ fun QuietCallContent(
     // How long the connection has been gone, so the banner can stop claiming it is
     // reconnecting once that stops being true. Defaulted for previews and screenshots.
     outageSeconds: Int = 0,
+    // Escalation to voice. Defaulted to Idle and a no-op so every existing caller,
+    // preview and screenshot keeps working, and so the icon can be rendered in each
+    // of its states without a second phone. The DECISION lives in CallEscalation;
+    // this screen only draws it.
+    escalation: CallEscalation.Escalation = CallEscalation.Escalation.Idle,
+    onRequestVoice: () -> Unit = {},
+    onAcceptVoice: () -> Unit = {},
+    onDeclineVoice: () -> Unit = {},
     // The conversation itself arrives as parameters, defaulted to the live
     // CallManager so the call site stays one argument list. Reading the singleton
     // inside the body instead would make this screen unrenderable anywhere but a
@@ -232,12 +243,87 @@ fun QuietCallContent(
             )
         }
 
+        // We asked. Our own microphone is still closed, and the copy says "asked"
+        // rather than "switching" so it cannot read as though they had agreed.
+        if (escalation is CallEscalation.Escalation.Requested) {
+            Text(
+                text = CallEscalationCopy.WAITING,
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(top = 8.dp),
+            )
+        }
+
+        // They asked us. NOTHING has happened on this device yet. The body and the
+        // accept button both name the microphone, because this person chose text for
+        // a reason and tapping is how that reason gets overridden.
+        if (escalation is CallEscalation.Escalation.Invited) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 12.dp)
+                    .background(
+                        MaterialTheme.colorScheme.surfaceVariant,
+                        RoundedCornerShape(16.dp),
+                    )
+                    .padding(16.dp),
+            ) {
+                Text(
+                    CallEscalationCopy.INVITED_TITLE,
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold,
+                )
+                Spacer(modifier = Modifier.height(4.dp))
+                Text(
+                    CallEscalationCopy.INVITED_BODY,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Spacer(modifier = Modifier.height(12.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    // Declining is listed FIRST and as a full button, not a dismiss.
+                    // Staying on text is not the lesser option here.
+                    OutlinedButton(onClick = onDeclineVoice) {
+                        Text(CallEscalationCopy.INVITED_DECLINE)
+                    }
+                    Button(onClick = onAcceptVoice) {
+                        Text(CallEscalationCopy.INVITED_ACCEPT)
+                    }
+                }
+            }
+        }
+
         Spacer(modifier = Modifier.height(12.dp))
 
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(12.dp, Alignment.CenterHorizontally),
         ) {
+            // The call icon appears ONLY when CallEscalation says a request can
+            // actually be sent. A permanently visible button that silently does
+            // nothing while reconnecting is worse than no button: it teaches the
+            // person that tapping does not work.
+            if (CallEscalation.canRequest(
+                    isTextMode = true,
+                    callState = callState,
+                    chatReady = chatReady,
+                    escalation = escalation,
+                )
+            ) {
+                IconButton(
+                    onClick = onRequestVoice,
+                    modifier = Modifier
+                        .size(52.dp)
+                        .semantics { contentDescription = CallEscalationCopy.ICON_DESCRIPTION },
+                    colors = IconButtonDefaults.filledIconButtonColors(
+                        containerColor = MaterialTheme.colorScheme.surfaceVariant,
+                        contentColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                    ),
+                ) {
+                    Icon(Icons.Outlined.Call, contentDescription = null)
+                }
+            }
+
             IconButton(
                 onClick = onEmergencyExit,
                 modifier = Modifier

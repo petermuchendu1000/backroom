@@ -11,6 +11,7 @@ import com.ongero.app.data.network.CallMode
 import com.ongero.app.data.network.ChatMessage
 import com.ongero.app.data.network.SignalingMessage
 import com.ongero.app.ui.screens.call.CallInfo
+import com.ongero.app.ui.screens.call.CallEscalation
 import com.ongero.app.ui.screens.call.CallState
 import com.ongero.app.ui.screens.call.QuietCallContent
 import com.ongero.app.ui.screens.home.IncomingPreviewDialog
@@ -173,6 +174,53 @@ class QuietModeScreenshotTest {
     }
 
     // ── The call itself ────────────────────────────────────────────
+
+    @Test
+    fun escalationIcon() = shot("10-quiet-call-icon", night = true) {
+        // The call icon is present only because canRequest() is satisfied here:
+        // text mode, CONNECTED, a live data channel, nothing already in flight.
+        QuietCallContent(
+            callInfo = callInfo,
+            callState = CallState.CONNECTED,
+            onEndCall = {},
+            onEmergencyExit = {},
+            messages = transcript,
+            chatReady = true,
+            escalation = CallEscalation.Escalation.Idle,
+        )
+    }
+
+    @Test
+    fun escalationAsked() = shot("11-quiet-asked-to-talk", night = true) {
+        // Our own microphone is still CLOSED. The line says "Asked", not "Switching",
+        // and the icon has gone because a second request is not a thing.
+        QuietCallContent(
+            callInfo = callInfo,
+            callState = CallState.CONNECTED,
+            onEndCall = {},
+            onEmergencyExit = {},
+            messages = transcript,
+            chatReady = true,
+            escalation = CallEscalation.Escalation.Requested(4),
+        )
+    }
+
+    @Test
+    fun escalationInvited() = shot("12-quiet-invited-to-talk", night = true) {
+        // The screen someone sees when the other person asks to talk. NOTHING has
+        // happened on this device. Both the body and the accept button name the
+        // microphone, and "Stay on text" is a full button listed first rather than a
+        // dismiss, because staying on text is not the lesser choice.
+        QuietCallContent(
+            callInfo = callInfo,
+            callState = CallState.CONNECTED,
+            onEndCall = {},
+            onEmergencyExit = {},
+            messages = transcript,
+            chatReady = true,
+            escalation = CallEscalation.Escalation.Invited(2),
+        )
+    }
 
     @Test
     fun quietCall() = shot("05-quiet-call", night = true) {
