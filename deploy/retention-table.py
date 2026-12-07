@@ -39,6 +39,45 @@ TABLES = [
     "device_signing_keys",
 ]
 
+# EVERY RETENTION-COMMENTED COLUMN IN THE WHOLE SCHEMA, whatever table it is in.
+#
+# WHY THIS SECOND QUERY EXISTS. TABLES above is a curated scope decision, and the
+# generator used to look at nothing else — so a column marked RETAINED: in any
+# other table was invisible to this document AND to the test that guards it.
+# MEASURED by an adversary pass: `COMMENT ON COLUMN reports.reason IS 'RETAINED:
+# ... held for ever.'` on a migrated database left `--check` exiting 0 and
+# printing "matches the schema", while the identical mutation on a column of a
+# table that IS listed exited 1. The guard was live where it looked and blind
+# everywhere else, and it would not have caught a `reports` column added by 008.
+#
+# Two such columns exist at this commit and neither was in the document:
+# reports.conversation_id and users.last_seen_enabled, both RETAINED. They are
+# not a scope decision anyone took; the generator simply never looked. So this
+# query finds them, STRAY_QUERY's results are rendered into the document under
+# their own heading, and any new one appears there the moment it is written.
+#
+# It is NOT fixed by adding those two tables to TABLES: that would pull in every
+# other column of `users` and `reports`, almost none of which carries a
+# RETAINED:/EPHEMERAL: comment, and the document is unpublishable while any
+# listed column is UNDOCUMENTED. Commenting them means a new migration, and new
+# DDL is not this script's to write.
+STRAY_QUERY = """
+SELECT c.relname || '\t' || a.attname || '\t' ||
+       format_type(a.atttypid, a.atttypmod) || '\t' ||
+       coalesce(col_description(c.oid, a.attnum), '')
+FROM pg_class c
+JOIN pg_namespace n ON n.oid = c.relnamespace
+JOIN pg_attribute a ON a.attrelid = c.oid
+WHERE n.nspname = 'public'
+  AND c.relkind = 'r'
+  AND NOT (c.relname = ANY(%s))
+  AND a.attnum > 0
+  AND NOT a.attisdropped
+  AND (col_description(c.oid, a.attnum) LIKE 'RETAINED:%%'
+    OR col_description(c.oid, a.attnum) LIKE 'EPHEMERAL:%%')
+ORDER BY c.relname, a.attnum
+"""
+
 QUERY = """
 SELECT c.relname || '\t' || a.attname || '\t' ||
        format_type(a.atttypid, a.atttypmod) || '\t' ||
@@ -90,9 +129,11 @@ Three consequences are stated plainly rather than left to be inferred:
 """
 
 
-def rows(dsn_env):
+def rows(dsn_env, query=None, allow_empty=False):
     literal = "{" + ",".join(TABLES) + "}"
-    sql = QUERY.replace("%s", "'" + literal + "'::text[]")
+    sql = (query or QUERY).replace("%%", "%").replace(
+        "%s", "'" + literal + "'::text[]"
+    )
     out = subprocess.run(
         ["psql", "-tA", "-F", "\x1f", "-v", "ON_ERROR_STOP=1", "-c", sql],
         capture_output=True,
@@ -110,14 +151,14 @@ def rows(dsn_env):
         if len(parts) != 4:
             raise SystemExit(f"unparseable catalog row: {line!r}")
         parsed.append(parts)
-    if not parsed:
+    if not parsed and not allow_empty:
         # An empty result would render as a document saying we keep nothing,
         # which is the most dangerous possible output of this script.
         raise SystemExit("no columns found: the database has no conversation tables")
     return parsed
 
 
-def render(parsed):
+def render(parsed, stray=()):
     out = [HEADER]
     undocumented = []
     counts = {"RETAINED": 0, "EPHEMERAL": 0}
@@ -140,10 +181,35 @@ def render(parsed):
         text = text.replace("|", "\\|").replace("\n", " ")
         out.append(f"| `{column}` | `{type_}` | {kept} | {text} |")
 
+    if stray:
+        # Named in the document rather than excused in a comment. These are
+        # retention facts in tables this document does not otherwise cover, and
+        # a retention document that omits a RETAINED column is the thing D3
+        # exists to prevent.
+        out.append("\n## Retained columns in other tables\n")
+        out.append(
+            "These columns carry a RETAINED/EPHEMERAL comment but live in tables "
+            "outside the per-table sections above. They are listed because the "
+            "comment is a retention fact; the tables themselves are documented "
+            "elsewhere."
+        )
+        out.append("")
+        out.append("| Table | Column | Type | Kept? | What it is |")
+        out.append("|---|---|---|---|---|")
+        for table, column, type_, comment in stray:
+            kind = "RETAINED" if comment.startswith("RETAINED:") else "EPHEMERAL"
+            text = comment[len(kind) + 1:].strip()
+            text = text.replace("|", "\\|").replace("\n", " ")
+            out.append(
+                f"| `{table}` | `{column}` | `{type_}` | {kind} | {text} |"
+            )
+            counts[kind] += 1
+
     out.append("")
     out.append(
         f"\n{counts['RETAINED']} retained, {counts['EPHEMERAL']} ephemeral, "
-        f"{len(undocumented)} undocumented, {len(parsed)} columns in total."
+        f"{len(undocumented)} undocumented, "
+        f"{len(parsed) + len(stray)} columns in total."
     )
     if undocumented:
         out.append(
@@ -159,7 +225,11 @@ def main():
     ap.add_argument("--out", default="docs/14_DATA_RETENTION.md")
     args = ap.parse_args()
 
-    text, undocumented = render(rows(dict(os.environ)))
+    env = dict(os.environ)
+    text, undocumented = render(
+        rows(env),
+        rows(env, STRAY_QUERY, allow_empty=True),
+    )
 
     if args.check:
         try:

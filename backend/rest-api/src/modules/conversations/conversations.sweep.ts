@@ -318,12 +318,30 @@ export class ConversationsSweep {
    * the sweep lowers it to doom a file (007_chat_threads.sql:252-254), so this direction
    * is the sanctioned one.
    *
-   * KNOWN GAP, REPORTED NOT PAPERED OVER: report_evidence has no foreign key or id
-   * reference to the conversation_media row its bytes were copied from, so this statement
-   * cannot tell "cited by a live report" from "not cited" and will doom a cited original.
-   * The design's answer is that evidence is a COPY under its own evidence_path with its
-   * own purge_at, so the original going is not evidence loss. That holds only while the
-   * copy is actually made.
+   * THE CITED-ORIGINAL QUESTION, SETTLED. This statement cannot tell "cited by a live
+   * report" from "not cited", so it DOES doom a cited original, and that is correct.
+   *
+   * 008 added report_evidence.source_media_id and a matching partial index, and both
+   * service agents in the build that wrote the media and report writers asked for a
+   * `NOT EXISTS (... re.source_media_id = md.id ...)` clause to be added here. It is
+   * deliberately NOT added, and the reason is the condition this comment used to end on:
+   * "that holds only while the copy is actually made". THE COPY IS NOW MADE.
+   * reports.service.ts writes the bytes to `evidence/<reportId>/<evidenceId>.bin` with
+   * its own sha256, its own 90-day purge_at, and — measured in
+   * reports.evidence.spec.ts — survival of the original's unlink AND of Delete Account
+   * on BOTH accounts, because users.service.ts only removes `users/<uuid>` while the
+   * evidence namespace is `evidence/**`.
+   *
+   * So the clause would buy no evidence, and it would COST retention: skipping the doom
+   * leaves a closed or consent-lost conversation's photo on disk until its own 30-day
+   * purge_at instead of deleting it at closure. For a product whose worst outcome is a
+   * stored photo of someone in distress, keeping a file longer for no evidentiary
+   * benefit is the wrong direction. source_media_id stays what 008 built it to be:
+   * provenance that says which file the copy came from, outliving the file by design
+   * (which is why it is a bare uuid with no foreign key).
+   *
+   * reports.evidence.spec.ts measures both halves against real rows — that the original
+   * IS doomed, and that the evidence is untouched when it happens.
    */
   private async step1DoomMedia(result: ConversationSweepResult): Promise<void> {
     const rows = await this.dataSource.query<Array<{ n: string }>>(

@@ -122,5 +122,14 @@ Three consequences are stated plainly rather than left to be inferred:
 | `public_key` | `bytea` | RETAINED | the raw Ed25519 public key. UNIQUE, so it is a durable device identifier and therefore the linkability mechanism itself, not merely a key. |
 | `revoked_at` | `timestamp with time zone` | RETAINED | when the key stopped being accepted for new messages. The row stays so that messages it already signed remain verifiable. |
 
+## Retained columns in other tables
 
-50 retained, 8 ephemeral, 0 undocumented, 58 columns in total.
+These columns carry a RETAINED/EPHEMERAL comment but live in tables outside the per-table sections above. They are listed because the comment is a retention fact; the tables themselves are documented elsewhere.
+
+| Table | Column | Type | Kept? | What it is |
+|---|---|---|---|---|
+| `reports` | `conversation_id` | `uuid` | RETAINED | the conversation a report is about, nulled when that conversation is swept. SET NULL and not CASCADE, so leaving does not destroy the case. |
+| `users` | `last_seen_enabled` | `boolean` | RETAINED | whether this user publishes last-seen. D4: it gates BOTH DIRECTIONS — a user whose flag is FALSE must not be shown anyone else's last_seen_at either. Turning yours off makes you blind too. Enforced query-side, in both directions. |
+
+
+52 retained, 8 ephemeral, 0 undocumented, 60 columns in total.

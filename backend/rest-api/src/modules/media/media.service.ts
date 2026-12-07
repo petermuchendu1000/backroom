@@ -53,6 +53,21 @@ const UUID_RE =
  * wrong (users.service.ts:11-17), and the property that IS testable — that this
  * layout is one the sweep accepts — is tested directly below.
  */
+/**
+ * The declared Content-Types that a body parser registered in this application
+ * will CONSUME before a controller sees the request.
+ *
+ * Kept in step with @nestjs/platform-express's registerParserMiddleware, which
+ * installs exactly `json` and `urlencoded`. media.routes.spec.ts asserts the
+ * live middleware stack against this list, so a parser added by anyone — here,
+ * in main.ts, or by a Nest upgrade — turns that test red instead of silently
+ * reopening the hang this list exists to prevent.
+ */
+export const PARSER_CLAIMED_CONTENT_TYPES = [
+  'application/json',
+  'application/x-www-form-urlencoded',
+];
+
 export function objectPathFor(uploaderId: string, mediaId: string): string {
   return `users/${uploaderId}/${mediaId}`;
 }
@@ -225,6 +240,18 @@ export class MediaService {
       // 'wx' fails if the path already exists, so a uuid collision or a
       // replayed write can never overwrite someone else's bytes. 0o600 because
       // nothing but this process reads the file.
+      //
+      // MUTATION NOTE, RECORDED RATHER THAN HIDDEN — this flag is UNTESTED
+      // defence in depth, exactly like the resolveUnderRoot() call above it.
+      // Changing it to 'w' leaves the whole media suite green (measured by an
+      // adversary pass: 91 passed, 2 skipped, identical to baseline), and no
+      // test can distinguish the two while both path components are
+      // server-generated uuids: the collision this guards is unreachable
+      // without a seam that lets a test choose the media id, and adding one
+      // would be production shape bought for a test. So the honest statement
+      // is that "two uploads can never overwrite each other" rests on
+      // crypto.randomUUID() uniqueness and NOT on this flag; the flag is what
+      // makes the claim true if that assumption ever fails.
       await fs.writeFile(absolute, clean.bytes, { flag: 'wx', mode: 0o600 });
     } catch (error) {
       // The row stays. See the header: a row with no bytes is a 404 that the
@@ -321,41 +348,57 @@ export class MediaService {
    * (unpipe, pause, raise) for the same reason.
    */
   private readCapped(req: IncomingMessage): Promise<Buffer> {
-    // THE DECLARED CONTENT-TYPE IS REFUSED, NOT IGNORED, AND THAT IS A FIX.
+    // A DECLARED CONTENT-TYPE THAT A BODY PARSER WOULD EAT IS REFUSED HERE.
     //
     // Nest's express adapter registers body-parser GLOBALLY ahead of every
-    // route (registerParserMiddleware; the live stack is `query, expressInit,
-    // jsonParser, urlencodedParser, bound dispatch`). Those parsers CONSUME the
-    // request stream whenever the declared type matches, so by the time this
-    // method ran, 'end' had already fired — and the listeners below were
-    // attached to a stream that was over. The promise never settled, no
-    // response was ever written, and requestTimeout could not save it because
-    // the request was COMPLETE and that timer was already cleared.
+    // route (express-adapter.js registerParserMiddleware, which installs
+    // exactly jsonParser and urlencodedParser; the live stack is `query,
+    // expressInit, jsonParser, urlencodedParser, bound dispatch`). Those
+    // parsers CONSUME the request stream when the declared type matches, so by
+    // the time this method ran, 'end' had already fired — and readCapped's
+    // listeners were attached to a stream that was over. The promise never
+    // settled, no response was ever written, and server.requestTimeout could
+    // not save it because the request was COMPLETE and that timer was already
+    // cleared.
     //
-    // MEASURED at the commit before this one, against the real app over real
-    // sockets: `Content-Type: application/json` with body `{}`, and
-    // `application/x-www-form-urlencoded` with `a=1` or with JPEG bytes, each
-    // returned NO RESPONSE WITHIN DEADLINE at 12s; an adversary pass watched
-    // one such request for 400 seconds with the socket still open. ~70 bytes
-    // bought a socket, an Express req/res pair and a pending promise for ever,
-    // and there is no rate limit on this endpoint. The accidental path mattered
-    // more than the malicious one: `curl -X POST --data-binary @photo.jpg`
-    // sends urlencoded BY DEFAULT, so the single most likely operator command
-    // was an unkillable request.
+    // MEASURED before this fix, against the real app over real sockets:
+    // `application/json` with body `{}`, and `application/x-www-form-urlencoded`
+    // with `a=1` or with JPEG bytes, each returned NO RESPONSE WITHIN DEADLINE
+    // at 12s; an adversary pass watched one such request for 400 seconds with
+    // the socket still open. ~70 bytes bought a socket, an Express req/res pair
+    // and a pending promise for ever, on an endpoint with no rate limit. The
+    // accidental path mattered more than the malicious one: `curl -X POST
+    // --data-binary @photo.jpg` sends urlencoded BY DEFAULT, so the single most
+    // likely operator command was an unkillable request.
     //
-    // The module's own contract already says the body is raw bytes and nothing
-    // else, so requiring the header to say so costs a real client nothing and
-    // turns every one of those hangs into a 415 carrying a verdict. An ABSENT
-    // Content-Type stays acceptable: no parser claims it, it was measured
-    // working (201), and node:http clients that stream bytes often omit it.
+    // WHY THIS IS A NAMED LIST AND NOT A WHITELIST OF octet-stream.
+    //
+    // The first version of this fix refused everything except
+    // application/octet-stream, and it broke a security property this module is
+    // built on: "a JPEG declared as image/png is stored as image/jpeg" went
+    // from 201 to 415. That test is not incidental — the whole point of
+    // sniffContentType() is that the stored and SERVED type comes from the
+    // bytes and never from the header, and a client that lies about the type
+    // must still get the truth stored. `image/png` is claimed by no registered
+    // parser, so the stream arrives intact and there is nothing to defend
+    // against. Refusing it bought no safety and gave up a tested guarantee.
+    //
+    // So the list names the types a parser in THIS application actually
+    // consumes. That is a closed, inspectable set rather than F2's open-ended
+    // one — and media.routes.spec.ts asserts the live express stack holds
+    // exactly those two parsers, so adding a third turns that test red and
+    // forces this list to be revisited. The readableEnded guard below is the
+    // structural backstop that makes a parser nobody updated this list for a
+    // REFUSAL rather than a hang.
     const declaredType = req.headers['content-type'];
     if (declaredType !== undefined) {
       const bare = declaredType.split(';')[0].trim().toLowerCase();
-      if (bare !== 'application/octet-stream') {
+      if (PARSER_CLAIMED_CONTENT_TYPES.includes(bare)) {
         return Promise.reject(
           new MediaRefusal(
             'unsupported_type',
-            `Content-Type must be application/octet-stream or absent`,
+            `Content-Type ${bare} is consumed by a body parser; send the raw ` +
+              `bytes as application/octet-stream or with no Content-Type`,
             'declared',
           ),
         );

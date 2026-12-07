@@ -537,6 +537,77 @@ describe('media hardening: the refusals that used to hang, leak or lie', () => {
     expect(after.body.includes(Buffer.from([0xff, 0xd8, 0xff]))).toBe(false);
   }, 30_000);
 
+  it('F7 REPORTS THE GAP: Delete Account by the uploader leaves a row claiming live bytes', async () => {
+    // NOT A TEST OF A FIX — a standing measurement of something this build does NOT
+    // repair, kept as a test so it cannot quietly stop being true. If it ever goes red,
+    // somebody fixed Delete Account and this should be inverted.
+    //
+    // WHAT IT MEASURES. object_path is `users/<uploader>/<mediaId>` and Delete Account
+    // does `fs.rm(<media.root>/users/<uuid>, {recursive:true, force:true})`
+    // (users.service.ts purgeMedia). That convergence is deliberate and it is what makes
+    // account deletion reach the bytes. The COST, which is nowhere in the client
+    // contract, is that the photo the OTHER member had already received is collateral:
+    // it is gone for them too, permanently, and the conversation_media row still says
+    // deleted_at IS NULL with purge_at up to 30 days out — so the row advertises live
+    // bytes that no longer exist.
+    //
+    // The client consequence is the sharp end: the contract keys "Photo no longer
+    // available, stop retrying" on purgeAt having passed, and here it has not, so a
+    // client that follows the contract renders a retryable error for a photo that can
+    // never come back. The client contract now says a 404 on media is TERMINAL
+    // regardless of purgeAt. The server-side repair (mark the departing uploader's rows
+    // deleted_at = NOW(), purge_at = NOW() inside the same transaction, while
+    // uploader_id is still set — it is ON DELETE SET NULL, so after the user row goes
+    // those rows can no longer be found) is a change to the account-deletion path and is
+    // not made here.
+    const up = await probe(origin, {
+      path: uploadUrl(ID.conversation),
+      headers: {
+        'Content-Type': 'application/octet-stream',
+        ...bearer(ID.sharer),
+      },
+      body: jpegWithGps(),
+      deadlineMs: 15_000,
+    });
+    expect(up.status).toBe(201);
+    const mediaId = JSON.parse(up.body.toString('utf8')).mediaId;
+
+    // THE OTHER MEMBER CAN FETCH IT. Asserted BEFORE the destructive step, so the 404
+    // afterwards cannot be a never-worked artefact.
+    const before = await get(
+      origin,
+      fetchUrl(ID.conversation, mediaId),
+      bearer(ID.listener),
+    );
+    expect(before.status).toBe(200);
+
+    // Exactly what users.service.ts purgeMedia does, for the UPLOADER.
+    await fs.rm(path.join(mediaRoot, 'users', ID.sharer), {
+      recursive: true,
+      force: true,
+    });
+
+    const after = await get(
+      origin,
+      fetchUrl(ID.conversation, mediaId),
+      bearer(ID.listener),
+    );
+    const [row] = await ds.query(
+      `SELECT deleted_at, purge_at > NOW() AS still_future
+         FROM conversation_media WHERE id = $1`,
+      [mediaId],
+    );
+    // eslint-disable-next-line no-console
+    console.log(
+      `[F7] recipient before=${before.status} after=${after.status}; ` +
+        `row deleted_at=${row.deleted_at} purge_at still in the future=${row.still_future}`,
+    );
+    expect(after.status).toBe(404);
+    // The row has NOT been told. This is the gap.
+    expect(row.deleted_at).toBeNull();
+    expect(row.still_future).toBe(true);
+  }, 30_000);
+
   it('F3: bytes stuffed inside an IDAT chunk do not survive the strip', async () => {
     const canary = 'CANARY-INSIDE-IDAT-GPS--1.2917,36.8219';
     const hostile = stuffIdat(pngWithGps(), Buffer.from(canary, 'latin1'));

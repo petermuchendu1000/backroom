@@ -777,6 +777,44 @@ describe('a copied file is a copy', () => {
     ]);
   });
 
+  it('refuses a file whose RECORDED size understates it, after reading the bytes', async () => {
+    // WHY THIS EXISTS. The cap is checked TWICE — once against the recorded byte_size
+    // (reports.service.ts, before any read) and once against the bytes actually read,
+    // because the copy is buffered in order to be hashed. Only the FIRST had a test:
+    // the case above sets recordedByteSize = MAX + 1, which trips the pre-read guard and
+    // returns before a byte is read, so the post-read branch was dead to the suite. An
+    // adversary pass named it and could not reach it.
+    //
+    // The state it guards is a row whose byte_size LIES LOW. That is not academic here:
+    // byte_size is written by the upload path from the POST-STRIP length, and an evidence
+    // copier that trusted it would buffer an unbounded file into memory on the strength
+    // of a number it did not verify. 007 has no upper bound on byte_size, so the
+    // database will not stop it either.
+    const conv = await makeConversation();
+    const media = await makeMedia({
+      conversationId: conv.id,
+      uploaderId: conv.listener,
+      // The file really is over the cap...
+      bytes: Buffer.alloc(MAX_EVIDENCE_COPY_BYTES + 1, 0x41),
+      // ...while the row claims it is tiny, so the pre-read guard waves it through.
+      recordedByteSize: 24,
+    });
+
+    const filed = await service.file(conv.sharer, {
+      conversationId: conv.id,
+      reason: 'abuse',
+      citedMediaIds: [media.id],
+      pastedTranscript: 'they sent me this',
+    });
+    expect(filed.evidence.serverHeldFile).toBe(0);
+    expect(filed.evidence.notCopied).toEqual([
+      { kind: 'file', reason: 'too_large', mediaId: media.id },
+    ]);
+    // No row, and no copy on disk under the evidence namespace for this report.
+    const rows = await evidenceRows(filed.reportId);
+    expect(rows.filter((r) => r.evidence_kind === 'file')).toHaveLength(0);
+  }, 60_000);
+
   it('writes no row for a media row whose bytes are already gone', async () => {
     const conv = await makeConversation();
     const media = await makeMedia({
@@ -1096,7 +1134,20 @@ describe('what this writes is collectable by the sweep that already exists', () 
 // ==================================================== 008's provenance, in use
 
 describe('008’s provenance, populated and usable', () => {
-  it('excludes a cited original from step 1’s candidate set, and releases it at purge', async () => {
+  // THE TITLE OF THE NEXT TEST IS DELIBERATELY ABOUT THIS MODULE, NOT ABOUT THE SWEEP.
+  //
+  // It runs 008's SUGGESTED predicate, which this file supplies — so no change to
+  // conversations.sweep.ts can turn it red, and it must not be read as evidence that the
+  // sweep carries that clause. It does not: `grep -c source_media_id
+  // conversations.sweep.ts` is 0 at this commit, and the test below it
+  // ("REPORTS THE GAP") measures what the real sweep actually does.
+  //
+  // What this test DOES prove, and what nothing else proves, is about THIS module: that
+  // source_media_id is populated with a value such a predicate can read. A column
+  // declared and never written — which is what report_evidence.envelope was before this
+  // build, and what conversation_media.unlink_attempts still is — would leave BOTH rows
+  // in the set, and that is the mutant this kills.
+  it('populates source_media_id so that 008’s suggested predicate can read it', async () => {
     const conv = await makeConversation();
     const cited = await makeMedia({ conversationId: conv.id, uploaderId: conv.listener });
     const uncited = await makeMedia({ conversationId: conv.id, uploaderId: conv.listener });

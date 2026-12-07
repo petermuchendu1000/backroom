@@ -19,6 +19,7 @@ const request: any = require('supertest');
 import { AppModule } from '../../app.module';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { MediaController } from './media.controller';
+import { PARSER_CLAIMED_CONTENT_TYPES } from './media.service';
 import { MediaModule } from './media.module';
 import { MediaService } from './media.service';
 
@@ -244,5 +245,38 @@ describe('media route manifest', () => {
       MediaModule,
     ) as unknown[];
     expect(controllers).toContain(MediaController);
+  });
+
+  /**
+   * THE LIST OF PARSER-CLAIMED CONTENT TYPES IS CHECKED AGAINST THE REAL STACK.
+   *
+   * readCapped() refuses a declared Content-Type that a body parser would consume,
+   * because a consumed stream made the handler await an 'end' that had already fired
+   * and the request hung for ever with no response and no timeout (measured: 400
+   * seconds, socket still open). That refusal is driven by a NAMED LIST, and a named
+   * list is only as good as the thing it is supposed to mirror.
+   *
+   * So this reads the live express middleware stack and asserts that the parsers in it
+   * are exactly the ones PARSER_CLAIMED_CONTENT_TYPES accounts for. If anyone adds a
+   * parser — in main.ts, via useBodyParser, or through a Nest upgrade that registers a
+   * third — this goes red and the list has to be revisited, instead of the hang quietly
+   * reopening for a type nobody thought about.
+   */
+  it('the live middleware stack holds only the parsers the refusal list knows about', () => {
+    const server: any = prefixed.getHttpAdapter().getInstance();
+    const names: string[] = (server?._router?.stack ?? []).map(
+      (layer: any) => layer.name,
+    );
+    // The fixture must really have found a stack, or the filter below is vacuous.
+    expect(names.length).toBeGreaterThan(0);
+    expect(names).toContain('jsonParser');
+    const parsers = names.filter((n) => /Parser$/.test(n)).sort();
+    expect(parsers).toEqual(['jsonParser', 'urlencodedParser']);
+    // And the list names one content type per parser found.
+    expect(PARSER_CLAIMED_CONTENT_TYPES).toEqual([
+      'application/json',
+      'application/x-www-form-urlencoded',
+    ]);
+    expect(PARSER_CLAIMED_CONTENT_TYPES).toHaveLength(parsers.length);
   });
 });

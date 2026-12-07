@@ -209,6 +209,8 @@ describe('reports route manifest', () => {
    * what makes this a proof about the guard rather than about routing.
    */
   it('and a request with no token is refused 401 by the REAL guard, not 404', async () => {
+    // Earlier tests in this file call the stub through the pass-through guard.
+    stubService.file!.mockClear();
     const moduleRef = await Test.createTestingModule({
       imports: [
         StubGlobalsModule,
