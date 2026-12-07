@@ -657,12 +657,9 @@ check "and both really are partial, not full indexes with a matching name" "2" \
 # that failed to insert makes every later assertion read as "correctly absent",
 # and that trap has already bitten this project once (case 9b carries the same
 # guard for the same reason).
-psql -v ON_ERROR_STOP=1 -q -d "$db" >/dev/null <<SQL
-INSERT INTO users (id) VALUES ('$CU_A'), ('$CU_B');
-INSERT INTO calls (id, sharer_id, listener_id) VALUES ('$CU_CALL', '$CU_A', '$CU_B');
-SQL
-conv_seed_rc=$?
-check "the conversation fixture's users and call actually inserted" "0" "$conv_seed_rc"
+sql_ok "the conversation fixture's users and call actually inserted" "$db" \
+  "INSERT INTO users (id) VALUES ('$CU_A'), ('$CU_B');
+   INSERT INTO calls (id, sharer_id, listener_id) VALUES ('$CU_CALL', '$CU_A', '$CU_B');"
 
 # POST /conversations as the design specifies it: one statement, ON CONFLICT
 # (origin_call_id), BOTH member rows, the ::conversation_role casts F10 requires,
@@ -694,8 +691,26 @@ check "and it is in the _unarmed population, not the _due one" "1,0" \
   "$(psql -d "$db" -tAc "SELECT (SELECT count(*) FROM conversations WHERE kept_at IS NULL AND keep_deadline IS NULL) || ',' ||
                                 (SELECT count(*) FROM conversations WHERE kept_at IS NULL AND keep_deadline IS NOT NULL)")"
 
-CONV_ID=$(psql -d "$db" -tAc "SELECT id FROM conversations")
-check "the conversation id was read back" "36" "$(printf '%s' "$CONV_ID" | wc -c | tr -d ' ')"
+# Not a bare assignment: `X=$(psql ...)` is itself a command, so under `set -eu`
+# (:17) a psql that fails here kills the whole script — no FAIL line, no trailer.
+# MEASURED while writing this case, twice.
+set +e
+CONV_ID=$(psql -v ON_ERROR_STOP=1 -d "$db" -tAc \
+            "SELECT coalesce((SELECT id::text FROM conversations LIMIT 1), '')")
+conv_id_rc=$?
+set -e
+check "reading the conversation id back succeeds" "0" "$conv_id_rc"
+check "the conversation id is a uuid" "36" "$(printf '%s' "$CONV_ID" | wc -c | tr -d ' ')"
+# If the create failed, CONV_ID is empty and every statement below would die with
+# 22P02 "invalid input syntax for type uuid" rather than with the constraint it is
+# testing. Substituting a well-formed id that matches no row keeps each later
+# assertion attributable to the thing it asserts. MEASURED: without this, breaking
+# keep_deadline back to NOT NULL produced twelve 22P02 failures that named no
+# constraint.
+if [ -z "$CONV_ID" ]; then
+  CONV_ID='00000000-0000-4000-8000-0000000000ff'
+  no "the conversation was never created, so every assertion below it is unattributable"
+fi
 sql_ok "the conversation can be marked kept" "$db" \
   "UPDATE conversations SET kept_at = NOW() WHERE id = '$CONV_ID'"
 
@@ -824,13 +839,10 @@ sql_ok "a message carrying both a signature and its key is accepted" "$db" \
 # A row may not lie about what it is. Each CHECK is exercised with a row that
 # satisfies the other two, so a pass attributes the refusal to the constraint named
 # rather than to whichever one happens to fire first.
-psql -v ON_ERROR_STOP=1 -q -d "$db" >/dev/null <<SQL
-INSERT INTO reports (id, reporter_user_id, reported_user_id, reason, conversation_id)
-VALUES ('d0000000-0000-4000-8000-00000000000d', '$CU_B', '$CU_A', 'other', '$CONV_ID');
-SQL
-rep_seed_rc=$?
-check "the report fixture actually inserted" "0" "$rep_seed_rc"
 REP='d0000000-0000-4000-8000-00000000000d'
+sql_ok "the report fixture actually inserted" "$db" \
+  "INSERT INTO reports (id, reporter_user_id, reported_user_id, reason, conversation_id)
+   VALUES ('$REP', '$CU_B', '$CU_A', 'other', '$CONV_ID')"
 SHA='0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef'
 
 sql_fails "a row claiming to be a file with no path/sha256/byte_size is refused" "23514" "$db" \
