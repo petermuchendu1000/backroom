@@ -357,15 +357,38 @@ dropdb_ "$db"
 # =====================================================================
 head_ "10. The password is never printed"
 # =====================================================================
+# The password under test has to be the one the server actually accepts. An
+# earlier version passed a made-up canary, which worked against a local cluster
+# started with --auth=trust and failed in CI against scram-sha-256 — and when
+# the run failed, the two redaction assertions passed VACUOUSLY, because a
+# script that printed nothing at all had certainly not printed the password.
+# So: use the real one, and require the run to succeed before believing the
+# absence means anything.
+SECRET="${PGPASSWORD:-}"
+HOW="the real PGPASSWORD"
+if [ -z "$SECRET" ]; then
+  # A trust-auth server ignores the value, so any non-empty string exercises
+  # the same code path. Still worth asserting: it is what gets echoed if
+  # where_am_i() is ever changed to print the whole connection string. But say
+  # so, because it is the weaker of the two checks and the stronger one is the
+  # whole reason this case exists.
+  SECRET="canary-not-printed-$$"
+  HOW="an invented canary — PGPASSWORD is unset, so this server is not asking for one"
+fi
+
 db=$(newdb)
 set +e
-OUT=$(PGDATABASE="$db" PGPASSWORD='sup3rs3cr3t-канарейка' MIGRATIONS_DIR="$REAL_MIGRATIONS" \
+OUT=$(PGDATABASE="$db" PGPASSWORD="$SECRET" MIGRATIONS_DIR="$REAL_MIGRATIONS" \
       MIGRATE_WAIT_SECONDS=5 sh "$MIGRATE" 2>&1)
 RC=$?
 set -e
 check "run succeeds" "0" "$RC"
-absent "the password does not appear in the output" "sup3rs3cr3t" "$OUT"
-contains "the connection is reported redacted" "@" "$OUT"
+if [ "$RC" -eq 0 ]; then
+  absent "the password does not appear in the output ($HOW)" "$SECRET" "$OUT"
+  contains "the connection is reported redacted" "@" "$OUT"
+else
+  no "cannot judge redaction: the run failed, so its silence proves nothing"
+fi
 dropdb_ "$db"
 
 # =====================================================================
