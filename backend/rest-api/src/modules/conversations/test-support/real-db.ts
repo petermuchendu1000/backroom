@@ -220,14 +220,38 @@ export async function seedPair(
     [ID.conversation, ID.sharer, ID.listener],
   );
 
-  // The caller asserts these BEFORE any assertion about behaviour counts. A
-  // fixture that silently inserted nothing makes every later "it is absent"
-  // check pass, which is the exact trap that has already bitten this project.
+  // THE FIXTURE ASSERTS ITSELF, so no call site can forget to.
+  //
+  // This used to be documented as "seedPair returns its own row counts so the
+  // caller asserts the fixture BEFORE any assertion about behaviour counts" —
+  // and that held for 5 of 40 call sites. The other 35 discarded the return
+  // value, so the anti-vacuous-green property was a property of five tests
+  // while being described as a property of the harness. Asserting here makes
+  // it true of all of them, and the counts are still returned so the call
+  // sites that check them explicitly keep reading.
+  //
+  // THROWN, NOT expect()ed, deliberately: this file is not a spec (jest's
+  // testRegex is `.*\.spec\.ts$`), so it should not depend on a test-framework
+  // global being installed. A thrown Error fails the test that called it and
+  // names the shape it actually got.
   const [counts] = await ds.query(`
     SELECT (SELECT count(*) FROM users)::int                AS users,
            (SELECT count(*) FROM conversations)::int        AS conversations,
            (SELECT count(*) FROM conversation_members)::int AS members
   `);
+  const want = { users: 4, conversations: 1, members: 2 };
+  if (
+    counts.users !== want.users ||
+    counts.conversations !== want.conversations ||
+    counts.members !== want.members
+  ) {
+    throw new Error(
+      `seedPair did not build the fixture it claims: wanted ` +
+        `${JSON.stringify(want)}, got ${JSON.stringify(counts)}. Nothing ` +
+        `asserted after this point would mean what it says — in particular ` +
+        `every "the row is absent" check would pass for the wrong reason.`,
+    );
+  }
   return counts;
 }
 
@@ -281,6 +305,27 @@ export async function counters(
     throw new Error(`expected one member row for ${userId}, got ${rows.length}`);
   }
   return { sentN: rows[0].s, ackedN: rows[0].a, readN: rows[0].r };
+}
+
+/**
+ * How many backends in THIS database are waiting on a lock another backend holds.
+ *
+ * This is the deterministic half of every "the second statement is blocked"
+ * assertion below. A wall-clock wait alone can only say "it has not answered
+ * yet", which a slow runner also satisfies — so a concurrency test resting on a
+ * timer can go green for the wrong reason. pg_blocking_pids() reports the
+ * actual wait-for graph, so `blockedBackends() === 1` says the second statement
+ * is parked behind a lock and not merely slow. Both assertions are kept: the
+ * timer proves it has not settled, this proves WHY.
+ */
+export async function blockedBackends(ds: DataSource): Promise<number> {
+  const [row] = await ds.query(
+    `SELECT count(*)::int AS n
+       FROM pg_stat_activity
+      WHERE datname = current_database()
+        AND cardinality(pg_blocking_pids(pid)) > 0`,
+  );
+  return row.n;
 }
 
 /** Wait a real interval. Used only to prove a statement is BLOCKED, not to poll. */

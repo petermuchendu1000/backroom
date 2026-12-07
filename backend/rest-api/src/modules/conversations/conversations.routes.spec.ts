@@ -1,7 +1,16 @@
-import { ExecutionContext, INestApplication, ValidationPipe } from '@nestjs/common';
+import {
+  ExecutionContext,
+  Global,
+  INestApplication,
+  Module,
+  ValidationPipe,
+} from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
+import { ScheduleModule, SchedulerRegistry } from '@nestjs/schedule';
 import { Test } from '@nestjs/testing';
 import { readFileSync } from 'fs';
 import { join } from 'path';
+import { DataSource } from 'typeorm';
 // @types/supertest is not a devDependency of this package and package.json is
 // not owned here, so the import is untyped on purpose — the same call
 // users.service.spec.ts already makes. supertest itself IS installed.
@@ -13,6 +22,7 @@ import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { ConversationsController } from './conversations.controller';
 import { ConversationsModule } from './conversations.module';
 import { ConversationsService } from './conversations.service';
+import { ConversationsSweep } from './conversations.sweep';
 
 /**
  * F9 — THE ROUTE MANIFEST MUST SET THE GLOBAL PREFIX ITSELF.
@@ -72,6 +82,37 @@ const passGuard = {
 };
 
 /**
+ * THE TWO GLOBAL PROVIDERS THE MODULE EXPECTS TO FIND, STUBBED.
+ *
+ * ConversationsModule imports nothing: in production DataSource comes from
+ * TypeOrmCoreModule and ConfigService from ConfigModule.forRoot({isGlobal:
+ * true}), and both are @Global, which is why the module needs no imports array
+ * and why the comment in conversations.module.ts says so. A bare testing
+ * module has neither, so an @Global stub module is the faithful analogue —
+ * faithful in the one respect that matters here, that the tokens arrive from
+ * outside the module rather than from its own providers array.
+ *
+ * overrideProvider cannot do this job: it REPLACES a provider a module already
+ * declares and does not introduce a token nothing provides. Measured — the
+ * first version of this file used overrideProvider(DataSource) and all 28
+ * tests failed with "Please make sure that the argument DataSource at index
+ * [0] is available in the ConversationsModule context".
+ *
+ * Both stubs are inert. Nothing in this file triggers the cron or runs a
+ * query; the scheduling assertion reads the registry instead of waiting an
+ * hour, and the service is overridden outright.
+ */
+@Global()
+@Module({
+  providers: [
+    { provide: DataSource, useValue: { query: jest.fn() } },
+    { provide: ConfigService, useValue: { get: jest.fn() } },
+  ],
+  exports: [DataSource, ConfigService],
+})
+class StubGlobalsModule {}
+
+/**
  * THE APP IS BUILT FROM ConversationsModule, NOT FROM A HAND-LISTED
  * CONTROLLER.
  *
@@ -87,7 +128,7 @@ const passGuard = {
  */
 async function buildApp(prefix: string | null): Promise<INestApplication> {
   const moduleRef = await Test.createTestingModule({
-    imports: [ConversationsModule],
+    imports: [StubGlobalsModule, ConversationsModule],
   })
     .overrideProvider(ConversationsService)
     .useValue(stubService)
@@ -250,5 +291,63 @@ describe('conversations route manifest', () => {
       expect(res.body.verdict).toBe(verdict);
       expect(res.body.serverSentN).toBe(7);
     }
+  });
+});
+
+/**
+ * THE SWEEP'S REGISTRATION, NOT THE SWEEP'S STATEMENTS.
+ *
+ * conversations.sweep.spec.ts proves the five steps and their order by calling
+ * runOnce() directly against a real database. That is exactly why it cannot
+ * notice whether anything ever CALLS runOnce in production: with
+ * ConversationsSweep absent from the module's providers, Nest never constructs
+ * it, @Cron(EVERY_HOUR) registers nothing, and all 26 of those tests stay
+ * green over a retention sweep that does not run. Measured, before this file
+ * asserted it: getCronJobs() was empty and `app.get(ConversationsSweep)`
+ * threw "this provider does not exist in the current context", while the whole
+ * rest-api suite reported 225 passed.
+ *
+ * The module is IMPORTED here rather than the provider hand-listed, for the
+ * same reason buildApp imports it: a spec that lists the provider itself tests
+ * its own array, not the module's.
+ *
+ * DataSource and ConfigService arrive from StubGlobalsModule, inert, for the
+ * reasons given there. The question here is purely whether Nest instantiates
+ * the class and whether the scheduler picks the decorator up.
+ */
+describe('the retention sweep is actually scheduled', () => {
+  let app: INestApplication;
+
+  beforeAll(async () => {
+    const moduleRef = await Test.createTestingModule({
+      imports: [StubGlobalsModule, ScheduleModule.forRoot(), ConversationsModule],
+    })
+      .overrideProvider(ConversationsService)
+      .useValue(stubService)
+      .overrideGuard(JwtAuthGuard)
+      .useValue(passGuard)
+      .compile();
+
+    app = moduleRef.createNestApplication();
+    await app.init();
+  });
+
+  afterAll(async () => {
+    await app?.close();
+  });
+
+  it('ConversationsModule instantiates the sweep, so the class is reachable', () => {
+    // The control for the assertion below: if Nest did not construct it, this
+    // throws "this provider does not exist in the current context" and the
+    // getCronJobs assertion would otherwise be reporting on the wrong module.
+    expect(app.get(ConversationsSweep)).toBeInstanceOf(ConversationsSweep);
+  });
+
+  it('and the @Cron on it is registered with the scheduler, not merely written', () => {
+    const jobs = app.get(SchedulerRegistry).getCronJobs();
+    // Exactly one: this module contributes one scheduled method
+    // (ConversationsSweep.sweep). A bare `toBeTruthy` would pass on an empty
+    // Map, which is the state this test exists to catch.
+    expect(jobs.size).toBe(1);
   });
 });

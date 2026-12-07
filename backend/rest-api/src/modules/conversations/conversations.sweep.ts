@@ -28,13 +28,30 @@ import * as path from 'path';
  *
  * WHY THE STEPS ARE SEPARATE TRANSACTIONS AND STEP 5 IS NOT.
  *
- * NOW() inside a transaction is the TRANSACTION's timestamp, frozen. Step 1 dooms with
- * `purge_at = NOW()` and step 2 collects with `purge_at <= NOW()`; the `<=` is what lets
- * a file doomed in step 1 be unlinked in the same run rather than one period later, and
- * it is correct under either transaction boundary. Step 5 is the opposite case: its two
- * statements MUST share one frozen NOW(), because the watermark it advances has to be the
- * maximum over exactly the set of rows the delete then removes. A second, later NOW()
- * would let a body arrive between the two and be deleted without being accounted for.
+ * NOW() inside a transaction is the TRANSACTION's timestamp, frozen.
+ *
+ * Steps 1 and 2 are deliberately NOT in one transaction, and the reason is step 2: it
+ * unlinks files. A transaction spanning them would hold row locks across filesystem
+ * I/O for as long as a batch takes, and a slow or hanging unlink would hold them
+ * indefinitely. Because they are separate, step 2's NOW() is strictly LATER than step
+ * 1's, so a row step 1 doomed to `purge_at = NOW()` is already strictly in the past
+ * when step 2 looks — which means `purge_at <= NOW()` and `purge_at < NOW()` select
+ * exactly the same rows here and NEITHER spelling is load-bearing.
+ *
+ * AN EARLIER VERSION OF THIS COMMENT CLAIMED OTHERWISE — that the `<=` was what made
+ * the same-run collection work, justified by a frozen NOW() across the two steps. That
+ * justification described a transaction that does not exist, and the claim was
+ * untestable: changing `<=` to `<` left all 26 of this file's tests green. The `<=` is
+ * kept because it is the honest spelling of the intent ("due now counts as due"), not
+ * because anything depends on it. What DOES make same-run collection work is simply
+ * that step 1 runs before step 2 in runOnce(), and THAT is tested: see "collects a
+ * conversation no client ever reported on, and its bytes go with it", which asserts
+ * mediaDoomed and mediaUnlinked both 1 from a single runOnce().
+ *
+ * Step 5 is the genuine opposite case: its two statements MUST share one frozen NOW(),
+ * because the watermark it advances has to be the maximum over exactly the set of rows
+ * the delete then removes. A second, later NOW() would let a body arrive between the
+ * two and be deleted without being accounted for. That one IS red-proved (m5, m6).
  *
  * Safe to run on more than one instance. Every statement is set-based and conditional,
  * the unlink treats ENOENT as success, and the deleted_at write is guarded on
@@ -199,6 +216,37 @@ export class ConversationsSweep {
    */
   private readonly unlinkAttempts = new Map<string, number>();
 
+  /**
+   * How many rows one batch selects. BATCH in production; a subclass lowers it so a
+   * test can reach the multi-batch path without 500 fixtures.
+   *
+   * A TEST SEAM, NOT A MUTANT. The alternative was to edit BATCH itself for the run,
+   * which proves a property of the edited file rather than of the shipped one. This
+   * keeps the shipped value shipped and the branch reachable, which is what the
+   * backlog test below needs in order to be able to fail at all.
+   */
+  protected get batchSize(): number {
+    return BATCH;
+  }
+
+  /**
+   * Rows whose unlink has already been attempted during the CURRENT run.
+   *
+   * WHY THIS EXISTS. The batch query selects `deleted_at IS NULL AND purge_at <= NOW()
+   * ORDER BY purge_at LIMIT n`, and deleted_at is written only on a SUCCESSFUL unlink.
+   * So a full batch of rows that cannot be unlinked was re-selected identically on
+   * every one of the MAX_BATCHES iterations: BATCH * MAX_BATCHES = 25,000 attempts
+   * against 500 real rows, an alarm blaming a backlog rather than the stuck rows, and
+   * — the part that is a retention failure rather than wasted work — every other due
+   * file behind them in purge_at order never attempted at all. Excluding what this run
+   * has already tried makes the loop advance past them instead of spinning on them.
+   *
+   * Cleared at the start of each run. The DURABLE across-runs counter is
+   * unlinkAttempts above, which is a different question (how many times has this row
+   * ever failed) and is what the alarm reads.
+   */
+  private readonly attemptedThisRun = new Set<string>();
+
   constructor(
     private readonly dataSource: DataSource,
     private readonly config: ConfigService,
@@ -238,6 +286,10 @@ export class ConversationsSweep {
       outboxBodiesDeleted: 0,
       alarms: 0,
     };
+
+    // Per-RUN state, cleared per run. unlinkAttempts is deliberately NOT cleared:
+    // it is the across-runs count the 3-attempt alarm reads.
+    this.attemptedThisRun.clear();
 
     await this.step1DoomMedia(result);
     await this.step2UnlinkMedia(result);
@@ -330,15 +382,17 @@ export class ConversationsSweep {
            FROM conversation_media
           WHERE deleted_at IS NULL
             AND purge_at <= NOW()
+            AND NOT (id = ANY($2::uuid[]))
           ORDER BY purge_at
           LIMIT $1`,
-        [BATCH],
+        [this.batchSize, Array.from(this.attemptedThisRun)],
       );
       if (rows.length === 0) {
         return;
       }
 
       for (const row of rows) {
+        this.attemptedThisRun.add(row.id);
         const unlinked = await this.unlink(root, row.object_path, row.id, result);
         if (!unlinked) {
           result.mediaUnlinkFailed++;
@@ -355,15 +409,15 @@ export class ConversationsSweep {
         result.mediaUnlinked++;
       }
 
-      if (rows.length < BATCH) {
+      if (rows.length < this.batchSize) {
         return;
       }
     }
 
     result.alarms++;
     this.logger.error(
-      `ALARM: media unlink backlog exceeded ${BATCH * MAX_BATCHES} rows in one run; ` +
-        'the published media bound does not hold until it drains',
+      `ALARM: media unlink backlog exceeded ${this.batchSize * MAX_BATCHES} rows ` +
+        'in one run; the published media bound does not hold until it drains',
     );
   }
 
@@ -474,15 +528,23 @@ export class ConversationsSweep {
             WHERE deleted_at IS NULL
               AND purge_at <= NOW()
               AND evidence_path IS NOT NULL
+              AND NOT (id = ANY($2::uuid[]))
             ORDER BY purge_at
             LIMIT $1`,
-          [BATCH],
+          [this.batchSize, Array.from(this.attemptedThisRun)],
         );
         if (rows.length === 0) {
           break;
         }
 
         for (const row of rows) {
+          // Same per-run exclusion as step 2, and for the same reason: deleted_at is
+          // written only on a successful unlink, so without this a full batch of rows
+          // that cannot be unlinked is re-selected identically on every iteration and
+          // every evidence row behind them in purge_at order is never attempted. The
+          // set is shared with step 2 and keyed by row id; a media id and an evidence
+          // id are both uuids and do not collide.
+          this.attemptedThisRun.add(row.id);
           const unlinked = await this.unlink(root, row.evidence_path, row.id, result);
           if (!unlinked) {
             result.evidenceUnlinkFailed++;
@@ -498,14 +560,14 @@ export class ConversationsSweep {
           result.evidenceUnlinked++;
         }
 
-        if (rows.length < BATCH) {
+        if (rows.length < this.batchSize) {
           break;
         }
         if (batch === MAX_BATCHES - 1) {
           result.alarms++;
           this.logger.error(
-            `ALARM: evidence unlink backlog exceeded ${BATCH * MAX_BATCHES} rows in one ` +
-              'run; the 90-day evidence hold does not hold until it drains',
+            `ALARM: evidence unlink backlog exceeded ${this.batchSize * MAX_BATCHES} ` +
+              'rows in one run; the 90-day evidence hold does not hold until it drains',
           );
         }
       }

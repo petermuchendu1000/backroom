@@ -7,6 +7,9 @@ import {
   ARM_KEEP_DEADLINE,
   CREATE_CONVERSATION,
   FETCH_PENDING,
+  KEEP_LOCK,
+  KEEP_MINE,
+  KEEP_PROMOTE,
   KEEP_WINDOW,
   LEAVE_CONVERSATION,
   LIST_CONVERSATIONS,
@@ -15,6 +18,7 @@ import {
   SEND_MESSAGE,
 } from './conversations.sql';
 import {
+  blockedBackends,
   counters,
   describeTarget,
   dropRealDatabase,
@@ -228,6 +232,48 @@ describe('conversations statements, against a real PostgreSQL', () => {
       // NOW the thread-open can move read_n, because acked_n permits it.
       const read = await service.markRead(ID.listener, ID.conversation, 3);
       expect(read).toEqual({ readN: 3, ackedN: 3 });
+    });
+
+    it('read_n never moves backwards, so a stale thread-open cannot revive a badge', async () => {
+      const fixture = await seedPair(ds, { kept: true });
+      expect(fixture).toEqual({ users: 4, conversations: 1, members: 2 });
+      for (const n of [1, 2, 3]) {
+        expect(
+          (await service.send(ID.sharer, ID.conversation, n, `m${n}`, null)).verdict,
+        ).toBe('accepted');
+      }
+      expect(await service.ack(ID.listener, ID.conversation, 3)).toEqual({
+        ackedN: 3,
+        bodiesReleased: 3,
+      });
+      expect(await service.markRead(ID.listener, ID.conversation, 3)).toEqual({
+        readN: 3,
+        ackedN: 3,
+      });
+      // The state this test is about, asserted before the thing under test runs:
+      // the badge is genuinely clear. "Still zero afterwards" proves nothing if
+      // it was never non-zero in between.
+      const seen = await service.list(ID.listener);
+      expect(seen).toHaveLength(1);
+      expect(Number(seen[0].unread)).toBe(0);
+
+      // A SECOND thread-open carrying a LOWER n. This is not exotic: it is a
+      // screen that was opened, scrolled and reopened, or a retried request
+      // whose payload was built before the newer messages arrived. GREATEST is
+      // what makes it a no-op instead of a rewind.
+      expect(await service.markRead(ID.listener, ID.conversation, 1)).toEqual({
+        readN: 3,
+        ackedN: 3,
+      });
+      const again = await service.list(ID.listener);
+      expect(Number(again[0].unread)).toBe(0);
+      // acked_n is the one counter mark-read must never touch (F2); assert it
+      // here too, so this case cannot pass by having broken that instead.
+      expect(await counters(ds, ID.listener)).toEqual({
+        sentN: 0,
+        ackedN: 3,
+        readN: 3,
+      });
     });
 
     it('acked_n does not appear as an assignment target in MARK_READ', async () => {
@@ -715,6 +761,123 @@ describe('conversations statements, against a real PostgreSQL', () => {
       expect(row.last_has_media).toBe(true);
     });
 
+    it('refuses media the PEER uploaded, even to this same conversation', async () => {
+      const fixture = await seedPair(ds, { kept: true });
+      expect(fixture).toEqual({ users: 4, conversations: 1, members: 2 });
+      // Uploaded by the listener, to the right conversation, not deleted. Every
+      // other condition in the bad_media test is satisfied, so only the
+      // uploader_id term can refuse it — which is what makes this case the one
+      // that holds that term in place.
+      const [media] = await ds.query(
+        `INSERT INTO conversation_media
+                (conversation_id, uploader_id, object_path, content_type,
+                 byte_size, purge_at)
+         VALUES ($1, $2, 'users/b/theirs.jpg', 'image/jpeg', 99, NOW() + INTERVAL '30 days')
+         RETURNING id`,
+        [ID.conversation, ID.listener],
+      );
+      expect(media.id).toBeTruthy();
+
+      const r = await service.send(ID.sharer, ID.conversation, 1, null, media.id);
+      expect(r.verdict).toBe('bad_media');
+      // A refused send stores nothing and moves no counter.
+      const [{ n }] = await ds.query(
+        'SELECT count(*)::int AS n FROM conversation_outbox',
+      );
+      expect(n).toBe(0);
+      expect((await counters(ds, ID.sharer)).sentN).toBe(0);
+    });
+
+    it(
+      'two concurrent sends of the same n serialise on the member row',
+      async () => {
+        const fixture = await seedPair(ds, { kept: true });
+        expect(fixture).toEqual({ users: 4, conversations: 1, members: 2 });
+
+        // THE RETRY RACE, FORCED. A flaky mobile link is exactly how a phone
+        // comes to have two requests for the same n in flight, which is why
+        // SEND_MESSAGE is idempotent at all. `FOR UPDATE OF m` is what makes
+        // the second one READ the bumped counter instead of discovering the
+        // collision at the primary key: without it the second statement
+        // reaches the outbox insert, blocks on the unique index instead of the
+        // member row, and raises 23505 when the first commits — which the
+        // service does not catch, so the phone gets a 500 and, per D8, retries
+        // it for ever.
+        const first = ds.createQueryRunner();
+        const second = ds.createQueryRunner();
+        try {
+          await first.connect();
+          await second.connect();
+          await first.startTransaction();
+          const [won] = await first.query(SEND_MESSAGE, [
+            ID.conversation,
+            ID.sharer,
+            1,
+            'the first attempt',
+            null,
+          ]);
+          expect(won.verdict).toBe('accepted');
+
+          await second.startTransaction();
+          let settled = false;
+          const retrying = second
+            .query(SEND_MESSAGE, [
+              ID.conversation,
+              ID.sharer,
+              1,
+              'the retry',
+              null,
+            ])
+            .then(
+              (r) => {
+                settled = true;
+                return { ok: true as const, rows: r };
+              },
+              (e) => {
+                settled = true;
+                return { ok: false as const, error: e };
+              },
+            );
+
+          // PROVE THE OVERLAP IS REAL, TWICE OVER. The timer says the retry has
+          // not answered; pg_blocking_pids says it is parked behind a lock
+          // rather than merely slow. A test that asserted only the outcome
+          // would pass on two sequential sends and prove nothing about a race.
+          await wait(400);
+          expect(settled).toBe(false);
+          expect(await blockedBackends(ds)).toBe(1);
+
+          await first.commitTransaction();
+          const outcome = await retrying;
+          expect(settled).toBe(true);
+
+          // THE MEASURED FACT: the retry is answered, not errored.
+          if (!outcome.ok) {
+            throw new Error(
+              `the concurrent retry raised instead of answering a verdict: ` +
+                `${String(outcome.error)}`,
+            );
+          }
+          expect(outcome.rows[0].verdict).toBe('already_accepted');
+          await second.commitTransaction();
+
+          // One row, and it is the FIRST attempt's bytes — the idempotency
+          // answer `already_accepted` is telling the truth about what is stored.
+          const stored = await ds.query(
+            'SELECT sender_n::int AS n, body FROM conversation_outbox',
+          );
+          expect(stored).toEqual([{ n: 1, body: 'the first attempt' }]);
+          expect((await counters(ds, ID.sharer)).sentN).toBe(1);
+        } finally {
+          if (first.isTransactionActive) await first.rollbackTransaction();
+          if (second.isTransactionActive) await second.rollbackTransaction();
+          await first.release();
+          await second.release();
+        }
+      },
+      20000,
+    );
+
     it('refuses a message with neither body nor media before it reaches the CHECK', async () => {
       await seedPair(ds, { kept: true });
       await expect(
@@ -774,6 +937,61 @@ describe('conversations statements, against a real PostgreSQL', () => {
       ).rejects.toBeInstanceOf(ForbiddenException);
     });
 
+    it('destroys the PEER\u2019s bodies and leaves the acker\u2019s own untouched', async () => {
+      // BOTH SIDES HAVE SPOKEN, which is what makes this assertion possible at
+      // all: with only one sender in the outbox, a delete that forgot whose
+      // rows it was releasing would look identical to a correct one.
+      const fixture = await seedPair(ds, { kept: true });
+      expect(fixture).toEqual({ users: 4, conversations: 1, members: 2 });
+
+      for (const n of [1, 2, 3]) {
+        expect(
+          (await service.send(ID.sharer, ID.conversation, n, `from-sharer-${n}`, null))
+            .verdict,
+        ).toBe('accepted');
+      }
+      for (const n of [1, 2]) {
+        expect(
+          (await service.send(ID.listener, ID.conversation, n, `from-listener-${n}`, null))
+            .verdict,
+        ).toBe('accepted');
+      }
+      // The fixture's own shape, asserted before the behaviour is: five bodies,
+      // three of them the sharer's. If this ever reads differently, every count
+      // below means something else.
+      const [before] = await ds.query(
+        `SELECT count(*)::int AS total,
+                count(*) FILTER (WHERE sender_id = $1)::int AS from_sharer,
+                count(*) FILTER (WHERE sender_id = $2)::int AS from_listener
+           FROM conversation_outbox`,
+        [ID.sharer, ID.listener],
+      );
+      expect(before).toEqual({ total: 5, from_sharer: 3, from_listener: 2 });
+
+      // The listener's device reports it holds everything the sharer sent.
+      // `sender_n <= acked_n` alone would match the listener's own n=1 and n=2.
+      const r = await service.ack(ID.listener, ID.conversation, 3);
+      expect(r).toEqual({ ackedN: 3, bodiesReleased: 3 });
+
+      const [after] = await ds.query(
+        `SELECT count(*)::int AS total,
+                count(*) FILTER (WHERE sender_id = $1)::int AS from_sharer,
+                count(*) FILTER (WHERE sender_id = $2)::int AS from_listener
+           FROM conversation_outbox`,
+        [ID.sharer, ID.listener],
+      );
+      expect(after).toEqual({ total: 2, from_sharer: 0, from_listener: 2 });
+
+      // And the fact the counts stand in for: the SHARER can still fetch the
+      // two messages the listener sent them. An ack is a statement about what
+      // the acker received, never a licence to drop what it has not delivered.
+      const pending = await service.pending(ID.sharer);
+      expect(pending.map((m) => m.body)).toEqual([
+        'from-listener-1',
+        'from-listener-2',
+      ]);
+    });
+
     it('writes acked_n and leaves sent_n and read_n alone', async () => {
       await seedPair(ds, { kept: true });
       await service.send(ID.sharer, ID.conversation, 1, 'one', null);
@@ -827,19 +1045,81 @@ describe('conversations statements, against a real PostgreSQL', () => {
     it(
       'TWO OVERLAPPING KEEPS both end with kept_at set',
       async () => {
-        await seedPair(ds, { kept: false });
+        const fixture = await seedPair(ds, { kept: false });
+        expect(fixture).toEqual({ users: 4, conversations: 1, members: 2 });
 
-        // The keep sheet appears on both phones when the session ends, so two
-        // people answering at once is the normal case. Held open on one
-        // connection while the other blocks on KEEP_LOCK.
-        const first = service.keep(ID.sharer, ID.conversation);
-        const second = service.keep(ID.listener, ID.conversation);
-        const [a, b] = await Promise.all([first, second]);
+        // THE OVERLAP IS FORCED, NOT HOPED FOR.
+        //
+        // An earlier version of this test started both keeps with Promise.all
+        // and asserted the outcome. MEASURED: it passed at 46/46 against a
+        // KEEP_LOCK with its `FOR UPDATE` line deleted, because two promises
+        // on one pool do not make two transactions overlap — the event loop
+        // happened to run them to completion in turn. So the test named as the
+        // proof of the row lock could not fail on its absence, and the comment
+        // in conversations.sql.ts calling that lock load-bearing rested on
+        // nothing. Driven by hand on two connections, the unlocked statement
+        // ends with BOTH member rows consenting and conversations.kept_at still
+        // NULL — mutual consent producing an unwritable thread.
+        const a = ds.createQueryRunner();
+        const b = ds.createQueryRunner();
+        try {
+          await a.connect();
+          await b.connect();
 
-        // Exactly one of the two promotes: whichever took the lock second is
-        // the one whose snapshot contains both consents.
-        const promoted = [a.keptAt, b.keptAt].filter((x) => x !== null);
-        expect(promoted.length).toBe(1);
+          // A takes the row lock and records its own consent, then holds.
+          await a.startTransaction();
+          const [locked] = await a.query(KEEP_LOCK, [ID.conversation]);
+          expect(locked.id).toBe(ID.conversation);
+          expect(locked.kept_at).toBeNull();
+          const [mineA] = await a.query(KEEP_MINE, [ID.conversation, ID.sharer]);
+          expect(mineA.keep_at).toBeTruthy();
+
+          // B answers the same sheet in the same instant and must WAIT: its
+          // step 2 and step 3 have to run in a snapshot that already contains
+          // A's consent, and only the lock can arrange that.
+          await b.startTransaction();
+          let settled = false;
+          const bLocking = b
+            .query(KEEP_LOCK, [ID.conversation])
+            .then((r) => {
+              settled = true;
+              return r;
+            });
+
+          // Blocked, proven two ways: it has not answered, and the wait-for
+          // graph says it is behind a lock rather than merely slow. Without
+          // `FOR UPDATE` this returns immediately and both assertions fail.
+          await wait(400);
+          expect(settled).toBe(false);
+          expect(await blockedBackends(ds)).toBe(1);
+
+          // A cannot promote: from inside A's snapshot the listener is still
+          // undecided. Asserted, because it is the reason the lock has to be
+          // held rather than taken and dropped.
+          const promoteA = await a.query(KEEP_PROMOTE, [ID.conversation]);
+          expect(promoteA).toEqual([]);
+          await a.commitTransaction();
+
+          await bLocking;
+          expect(settled).toBe(true);
+          const [mineB] = await b.query(KEEP_MINE, [
+            ID.conversation,
+            ID.listener,
+          ]);
+          expect(mineB.keep_at).toBeTruthy();
+
+          // B's snapshot now contains A's committed consent, so B is the one
+          // that promotes. Exactly one of the two does, and it is the second.
+          const promoteB = await b.query(KEEP_PROMOTE, [ID.conversation]);
+          expect(promoteB).toHaveLength(1);
+          expect(promoteB[0].kept_at).toBeTruthy();
+          await b.commitTransaction();
+        } finally {
+          if (a.isTransactionActive) await a.rollbackTransaction();
+          if (b.isTransactionActive) await b.rollbackTransaction();
+          await a.release();
+          await b.release();
+        }
 
         const [conv] = await ds.query(
           'SELECT kept_at FROM conversations WHERE id = $1',
@@ -854,7 +1134,10 @@ describe('conversations statements, against a real PostgreSQL', () => {
         );
         expect(undecided).toBe(0);
 
-        // And the thread is now writable.
+        // THE CONSEQUENCE THAT MAKES IT A BUG RATHER THAN A FIELD BEING NULL:
+        // SEND_MESSAGE answers not_kept while kept_at is NULL, so the unlocked
+        // statement leaves two people who both said Keep looking at a thread
+        // neither can write in.
         expect(
           (await service.send(ID.sharer, ID.conversation, 1, 'x', null)).verdict,
         ).toBe('accepted');

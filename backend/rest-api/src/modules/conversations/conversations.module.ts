@@ -2,6 +2,7 @@ import { Module } from '@nestjs/common';
 
 import { ConversationsController } from './conversations.controller';
 import { ConversationsService } from './conversations.service';
+import { ConversationsSweep } from './conversations.sweep';
 
 /**
  * NO TypeOrmModule.forFeature HERE, AND NO ENTITIES.
@@ -24,14 +25,25 @@ import { ConversationsService } from './conversations.service';
  * conversations.routes.spec.ts asserts the manifest under the real global
  * prefix for that reason.
  *
- * THE SWEEP IS NOT REGISTERED HERE YET. conversations.sweep.ts belongs to the
- * sweep agent and does not exist at this commit; adding it to `providers`
- * before it exists would not compile. When it lands it goes in the providers
- * array below, and ScheduleModule.forRoot() is already in AppModule.
+ * THE SWEEP IS REGISTERED, AND ITS REGISTRATION IS TESTED.
+ *
+ * ConversationsSweep carries @Cron(CronExpression.EVERY_HOUR), and a @Cron on
+ * a class Nest never instantiates is not a schedule — it is a comment. With
+ * this provider missing, every one of the sweep's 26 tests still passed
+ * (they call runOnce() directly) while SchedulerRegistry.getCronJobs() was
+ * empty, so nothing lowered a purge_at, unlinked a byte, deleted a
+ * conversation row or purged report_evidence in production. Measured, with
+ * this line removed: `getCronJobs().size` 1 -> 0, and the whole rest-api
+ * suite stayed green. conversations.routes.spec.ts now asserts the job
+ * exists, for the same reason the controller is asserted below: so that the
+ * next refactor cannot silently unregister it and leave the tests green.
+ *
+ * ScheduleModule.forRoot() is already in AppModule (app.module.ts:32), so
+ * nothing more is needed there.
  */
 @Module({
   controllers: [ConversationsController],
-  providers: [ConversationsService],
+  providers: [ConversationsService, ConversationsSweep],
   exports: [ConversationsService],
 })
 export class ConversationsModule {}

@@ -523,6 +523,51 @@ describe('F4 step 1 — dooming media, before step 3 can cascade the row away', 
     expect(await exists(media.absolute)).toBe(false);
   });
 
+  it('dooms media in a CLOSED conversation whose file is nowhere near its own purge_at', async () => {
+    // STEP 1's PREDICATE HAS THREE DISJUNCTS AND THIS IS THE THIRD. The other two
+    // are covered above; this one was not, and deleting `OR c.closed_at IS NOT NULL`
+    // left all 26 tests green. The gap was invisible because every other closed-
+    // conversation fixture in this file pairs it with media that is ALREADY past
+    // purge_at, so the file would have been collected by step 2 regardless.
+    //
+    // Kept and then closed an hour ago: one of the two people left a thread both had
+    // agreed to keep. The file is 29 days from its own deadline, so ONLY the closed
+    // branch can doom it.
+    const conv = await makeConversation({
+      age: '31 days',
+      keptAt: '30 days',
+      closedAt: '1 hour',
+    });
+    const media = await makeMedia({
+      conversationId: conv.id,
+      uploaderId: conv.sharer,
+      purgeAt: `+ INTERVAL '29 days'`,
+    });
+
+    // The fixture's own state first: the file is present and NOT yet due, so
+    // "the file is gone" below cannot be true for some other reason.
+    expect(await exists(media.absolute)).toBe(true);
+    expect(await mediaDeletedAt(media.id)).toBeNull();
+    const [{ due }] = await q<{ due: boolean }>(
+      `SELECT (purge_at <= NOW()) AS due FROM conversation_media WHERE id = $1`,
+      [media.id],
+    );
+    expect(due).toBe(false);
+
+    const result = await sweep.runOnce();
+
+    expect(result.mediaDoomed).toBe(1);
+    expect(result.mediaUnlinked).toBe(1);
+    expect(result.mediaUnlinkFailed).toBe(0);
+    expect(await exists(media.absolute)).toBe(false);
+
+    // The TOMBSTONE itself survives: it closed an hour ago, not 30 days ago. Leaving
+    // is what dooms the files, not what deletes the thread — and asserting it here
+    // keeps this case from passing by having deleted everything.
+    expect(result.conversationsDeletedDue).toBe(0);
+    expect(await conversationExists(conv.id)).toBe(true);
+  });
+
   it('unlinks a file that is simply past its own purge_at, with the thread still live', async () => {
     const conv = await makeConversation({ age: '31 days', keptAt: '30 days' });
     const media = await makeMedia({
@@ -702,6 +747,178 @@ describe('F4 step 3 — cluster 2 predicate only; the tombstone must survive', (
 });
 
 // ==================================================================== step 4
+
+/**
+ * A sweep whose batch holds two rows, so the multi-batch path is reachable without
+ * 500 fixtures. batchSize is a protected getter on ConversationsSweep for exactly
+ * this, and overriding it changes nothing else about the object under test.
+ */
+class TwoAtATimeSweep extends ConversationsSweep {
+  protected get batchSize(): number {
+    return 2;
+  }
+}
+
+describe('step 2 advances past rows it cannot unlink, instead of spinning on them', () => {
+  it('attempts each stuck row ONCE per run and still reaches the row behind them', async () => {
+    // THE STARVATION. The batch query selects `deleted_at IS NULL AND purge_at <=
+    // NOW() ORDER BY purge_at LIMIT n`, and deleted_at is written only on a
+    // SUCCESSFUL unlink. So a FULL batch of un-unlinkable rows used to be re-selected
+    // identically on every iteration: BATCH * MAX_BATCHES attempts against BATCH real
+    // rows, an alarm blaming a backlog rather than the stuck rows, and every due file
+    // behind them in purge_at order never attempted at all.
+    //
+    // Two stuck rows fill a batch of two; one good file sits behind them, OLDER in
+    // purge_at order than nothing and younger than both, so only a loop that advances
+    // can ever see it.
+    const conv = await makeConversation({ age: '31 days', keptAt: '30 days' });
+    const stuckA = await makeMedia({
+      conversationId: conv.id,
+      uploaderId: conv.sharer,
+      purgeAt: `- INTERVAL '3 hours'`,
+      asDirectory: true,
+    });
+    const stuckB = await makeMedia({
+      conversationId: conv.id,
+      uploaderId: conv.sharer,
+      purgeAt: `- INTERVAL '2 hours'`,
+      asDirectory: true,
+    });
+    const behind = await makeMedia({
+      conversationId: conv.id,
+      uploaderId: conv.sharer,
+      purgeAt: `- INTERVAL '1 hour'`,
+    });
+
+    // The fixture, asserted before anything is swept: three due rows, in this order.
+    const due = await q<{ id: string }>(
+      `SELECT id FROM conversation_media
+        WHERE deleted_at IS NULL AND purge_at <= NOW() ORDER BY purge_at`,
+    );
+    expect(due.map((r) => r.id)).toEqual([stuckA.id, stuckB.id, behind.id]);
+    expect(await exists(behind.absolute)).toBe(true);
+
+    const limited = new TwoAtATimeSweep(
+      ds,
+      new ConfigService({ media: { root: mediaRoot } }),
+    );
+    const result = await limited.runOnce();
+
+    // EACH STUCK ROW ATTEMPTED EXACTLY ONCE. Before the fix this was 2 * MAX_BATCHES
+    // = 100, and the run ended on the backlog alarm.
+    expect(result.mediaUnlinkFailed).toBe(2);
+
+    // AND THE ROW BEHIND THEM WAS REACHED. This is the retention half of the finding:
+    // a file past its deadline, unreachable only because two others ahead of it in
+    // purge_at order could not be removed.
+    expect(result.mediaUnlinked).toBe(1);
+    expect(await exists(behind.absolute)).toBe(false);
+    expect(await mediaDeletedAt(behind.id)).not.toBeNull();
+
+    // The stuck bytes are still there and still recorded, which is the deliberate
+    // choice step 3's media guard depends on.
+    expect(await exists(stuckA.absolute)).toBe(true);
+    expect(await exists(stuckB.absolute)).toBe(true);
+    expect(await mediaDeletedAt(stuckA.id)).toBeNull();
+    expect(await mediaDeletedAt(stuckB.id)).toBeNull();
+
+    // NO BACKLOG ALARM: the run drained what it could. An alarm here would be the
+    // wrong diagnosis handed to whoever is paged — "too much work" instead of "two
+    // rows cannot be unlinked", which is what the 3-attempt alarm says separately.
+    expect(result.alarms).toBe(0);
+  });
+
+  it('does the same for evidence, which is what the 90-day hold rests on', async () => {
+    // STEP 4 HAD THE IDENTICAL SHAPE and guards the hold F4 calls the most important
+    // of the five. Two stuck evidence files fill a batch of two; a third, older than
+    // neither and due, sits behind them.
+    const reporter = await makeUser();
+    const reported = await makeUser();
+    const report = await makeReport(reporter, reported);
+    const stuckA = await makeFileEvidence({
+      reportId: report,
+      conversationId: null,
+      purgeAt: `- INTERVAL '3 hours'`,
+      asDirectory: true,
+    });
+    const stuckB = await makeFileEvidence({
+      reportId: report,
+      conversationId: null,
+      purgeAt: `- INTERVAL '2 hours'`,
+      asDirectory: true,
+    });
+    const behind = await makeFileEvidence({
+      reportId: report,
+      conversationId: null,
+      purgeAt: `- INTERVAL '1 hour'`,
+    });
+    expect(await exists(behind.absolute)).toBe(true);
+    expect(await evidenceRowCount(behind.id)).toBe('1');
+
+    const limited = new TwoAtATimeSweep(
+      ds,
+      new ConfigService({ media: { root: mediaRoot } }),
+    );
+    const result = await limited.runOnce();
+
+    expect(result.evidenceUnlinkFailed).toBe(2);
+    expect(result.evidenceUnlinked).toBe(1);
+    // The row behind them is unlinked AND its row is gone — the hold enforced, not
+    // merely attempted.
+    expect(await exists(behind.absolute)).toBe(false);
+    expect(await evidenceRowCount(behind.id)).toBe('0');
+    // The stuck rows keep their bytes and their rows, so the path is still findable.
+    expect(await exists(stuckA.absolute)).toBe(true);
+    expect(await exists(stuckB.absolute)).toBe(true);
+    expect(await evidenceRowCount(stuckA.id)).toBe('1');
+    expect(await evidenceRowCount(stuckB.id)).toBe('1');
+    expect(result.alarms).toBe(0);
+  });
+});
+
+describe('F4 step 3 — the _unarmed pass needs the same media guard as cluster 2', () => {
+  it('holds an unarmed conversation back while its bytes are still on disk', async () => {
+    // THE GUARD IS ON BOTH DELETE PASSES, AND ONLY ONE OF THEM WAS TESTED. Deleting
+    // `NOT EXISTS (conversation_media ... deleted_at IS NULL)` from the _unarmed pass
+    // left all 26 tests green: the existing guard test exercises cluster 2's pass,
+    // which an unarmed conversation (kept_at NULL, keep_deadline NULL) cannot match.
+    //
+    // A directory at object_path, so the unlink really returns EISDIR rather than
+    // being stubbed — the process runs as root here, so a chmod would not have failed.
+    const conv = await makeConversation({ age: '10 days', keepDeadline: null, keptAt: null });
+    const media = await makeMedia({
+      conversationId: conv.id,
+      uploaderId: conv.sharer,
+      purgeAt: `+ INTERVAL '20 days'`,
+      asDirectory: true,
+    });
+    expect(await conversationExists(conv.id)).toBe(true);
+    expect(await exists(media.absolute)).toBe(true);
+
+    const result = await sweep.runOnce();
+
+    // Step 1 dooms it, step 2 tries and genuinely fails.
+    expect(result.mediaDoomed).toBe(1);
+    expect(result.mediaUnlinked).toBe(0);
+    expect(result.mediaUnlinkFailed).toBe(1);
+
+    // SO STEP 3 MUST NOT DELETE THE CONVERSATION. conversation_media.conversation_id
+    // is ON DELETE CASCADE, so deleting the row here would take the only record of
+    // object_path with it and leave the bytes on disk with nothing naming them —
+    // step 2's failure arriving one step later and permanently.
+    expect(result.conversationsDeletedUnarmed).toBe(0);
+    expect(await conversationExists(conv.id)).toBe(true);
+    expect(await mediaDeletedAt(media.id)).toBeNull();
+    expect(await exists(media.absolute)).toBe(true);
+
+    // STATED COST, asserted so it is a decision and not an accident: a file that can
+    // never be unlinked makes its conversation immortal. That is what the 3-attempt
+    // alarm is for, and a row stuck behind a human beats bytes nobody can find.
+    const second = await sweep.runOnce();
+    expect(second.conversationsDeletedUnarmed).toBe(0);
+    expect(await conversationExists(conv.id)).toBe(true);
+  });
+});
 
 describe('F4 step 4 — the 90-day evidence hold, which nothing enforced before', () => {
   it('unlinks the bytes and then deletes the row', async () => {

@@ -457,6 +457,17 @@ db=$(newdb)
 run_migrate "$db" "$REAL_MIGRATIONS"
 check "baseline run succeeds" "0" "$RC"
 
+# set +e AROUND THE HEREDOC, NOT JUST THE CAPTURE AFTER IT.
+#
+# This file runs under `set -eu` (:17), which makes a bare failing command kill the
+# script. MEASURED, by adding a non-existent column to the audit_logs insert below:
+# the suite exited 3 having printed 64 PASS lines instead of 145, ZERO FAIL lines, no
+# trailer at all, and never printed `check "the fixture actually inserted"` — the one
+# line written to make this fixture attributable was the one line that could not run,
+# because `seed_rc=$?` is unreachable when set -e has already killed the shell. Case
+# 9c below was fixed for exactly this and 9b was not. 81 of the suite's checks, the
+# whole conversation-schema case among them, sit downstream of this heredoc.
+set +e
 psql -v ON_ERROR_STOP=1 -q -d "$db" >/dev/null <<'SQL'
 INSERT INTO users (id) VALUES
   ('11111111-1111-1111-1111-111111111111'),
@@ -484,6 +495,7 @@ INSERT INTO reports (reporter_user_id, reported_user_id, reason)
   VALUES ('22222222-2222-2222-2222-222222222222','11111111-1111-1111-1111-111111111111','other');
 SQL
 seed_rc=$?
+set -e
 # The seed must be asserted before anything is measured: if it silently failed, every
 # count below would read zero and the case would pass having tested nothing.
 check "the fixture actually inserted" "0" "$seed_rc"

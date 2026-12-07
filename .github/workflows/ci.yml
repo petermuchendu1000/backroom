@@ -274,25 +274,37 @@ jobs:
       # passing one, so jest exiting 1 on "No tests found" is the behaviour we want.
       # Same guard as the Go and Android jobs, for the same reason: `npm test` exits 0
       # for a spec file that has quietly stopped collecting tests, so BUILD SUCCESSFUL
-      # does not prove the suite ran. 225 across 12 suites on this commit, measured by
-      # this same awk line on seven clean runs (socket, TCP+scram, and three runs of
-      # this exact step body under `bash -e`). Raise it in the same commit that adds
-      # tests -- it sat at 127 while the suite grew to 225, which would have let 98
-      # tests disappear without turning CI red. 127 is not a coincidence: with the
-      # three conversations specs excluded the suite still reports exactly 127, which
-      # is the measurement that says the floor had gone 98 stale, not merely stale.
+      # does not prove the suite ran. 235 across 12 suites on this commit, measured by
+      # this same awk line against a unix-socket PostgreSQL 15.20 after the
+      # integration pass. Raise it in the same commit that adds tests -- it sat at 127
+      # while the suite grew to 225, which would have let 98 tests disappear without
+      # turning CI red.
+      #
+      # 235 = 225 + the 10 the integration pass added, every one of them a test that
+      # was MEASURED to go red against a deliberately broken implementation before it
+      # was counted here:
+      #   +2 conversations.routes.spec.ts  -- the sweep's @Cron is registered at all
+      #                                       (red: getCronJobs().size 1 -> 0)
+      #   +4 conversations.statements.spec.ts -- ack leaves the acker's own outbox
+      #                                       rows alone; read_n never goes backwards;
+      #                                       media the peer uploaded is refused; two
+      #                                       concurrent sends of one n serialise
+      #   +4 conversations.sweep.spec.ts   -- step 1 dooms a CLOSED conversation's
+      #                                       media; step 3's _unarmed pass keeps its
+      #                                       media guard; steps 2 and 4 each advance
+      #                                       past rows they cannot unlink
       #
       # WHAT THIS FLOOR DOES AND DOES NOT CATCH, stated because the number alone
       # invites the wrong reading: awk reads the TOTAL field, which counts failures
-      # too, so a suite that connects to nothing and fails all 72 real-DB tests still
-      # reports 225 total and still clears the floor. What turns that red is the step's
+      # too, so a suite that connects to nothing and fails all 80 real-DB tests still
+      # reports 235 total and still clears the floor. What turns that red is the step's
       # own exit status -- `npm test` exits 1 and, with pipefail, so does the pipeline,
       # under the `bash -e` GitHub gives a `run:` block. The floor guards the other
       # failure, the silent one: a suite that stops COLLECTING and so has nothing to
       # fail. The two guards are not interchangeable and both are needed.
       #
       # Left on jest's default parallel workers rather than --runInBand. MEASURED safe:
-      # 225 passed on three separate runs with the default worker count. That is a
+      # 235 passed on the default worker count after the integration pass. That is a
       # property of these two real-DB specs, though, not of the job -- each provisions
       # its OWN database (conv_stmt_spec_<pid>_<base36>, conv_sweep_spec_<pid>_<base36>)
       # and one of them TRUNCATEs the tables it owns. A new real-DB spec that shares a
@@ -307,7 +319,7 @@ jobs:
           npm test 2>&1 | tee "$log"
           total=$(awk '/^Tests:/ {for (i = 1; i <= NF; i++) if ($i == "total") print $(i-1)}' "$log" | tail -1)
           echo "Jest: ${total:-0} test(s) total"
-          test "${total:-0}" -ge 225
+          test "${total:-0}" -ge 235
 
   android:
     name: app (Android unit tests)
