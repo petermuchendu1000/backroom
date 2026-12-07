@@ -116,6 +116,47 @@ jobs:
       - name: Test the Redis entrypoint
         run: sh deploy/test-redis-durability.sh
 
+  migrations:
+    name: migrations (shell + postgres 15)
+    runs-on: ubuntu-latest
+    # postgres:15-alpine is what docker-compose.yml runs. The behaviour the
+    # runner depends on is version-specific — PostgreSQL refuses to USE an enum
+    # value in the transaction that ADDed it — so the test runs against the
+    # same major version rather than whatever the runner image happens to ship.
+    services:
+      postgres:
+        image: postgres:15-alpine
+        env:
+          POSTGRES_USER: ongero
+          POSTGRES_PASSWORD: ci_only_not_a_secret
+          POSTGRES_DB: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U ongero"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    env:
+      PGHOST: localhost
+      PGPORT: 5432
+      PGUSER: ongero
+      PGPASSWORD: ci_only_not_a_secret
+      PGDATABASE: postgres
+    steps:
+      - uses: actions/checkout@v4
+
+      # The suite creates and drops databases and refuses to report success
+      # without a server, so a client is required, not optional.
+      - name: Install the psql client
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y postgresql-client
+          psql --version
+
+      - name: Test the migration runner
+        run: sh deploy/test-migrations.sh
+
   rest-api:
     name: rest-api (NestJS)
     runs-on: ubuntu-latest

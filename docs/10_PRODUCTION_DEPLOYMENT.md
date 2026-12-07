@@ -362,16 +362,33 @@ You want `certificate obtained successfully` for both hosts. If you see ACME fai
 fix DNS and **wait** before retrying; Let's Encrypt rate-limits repeated failures per
 domain.
 
-> **One-time-only migrations.** `docker-compose.yml` mounts the three SQL files in
-> `backend/migrations/` into `docker-entrypoint-initdb.d`. Postgres runs those **only when
-> it initialises an empty data directory** — i.e. the very first start of the
-> `postgres_data` volume. If that volume already exists, they are silently skipped and
-> you get an empty schema with no error. Step 10 checks for the tables. To apply a
-> migration added later, run it explicitly:
+> **Migrations apply themselves.** The `migrate` service runs `deploy/migrate.sh` to
+> completion on every `up`, before `rest-api` starts, and the API does not start if it
+> fails. Nothing has to be run by hand, and a migration added later is picked up on the
+> next deploy.
+>
+> This used to be a trap. The SQL files were mounted into
+> `docker-entrypoint-initdb.d`, which Postgres runs **only when it initialises an empty
+> data directory**. On any box whose `postgres_data` volume already existed they were
+> skipped — no error, no log line, an empty schema — and the remedy was to remember to
+> run `psql` yourself. Those mounts are gone; the runner is the single path.
+>
+> What it guarantees: each file is applied exactly once in filename order and recorded
+> in a `schema_migrations` ledger; a migration and its ledger row commit together, so a
+> crash cannot leave one without the other; a file edited after it was applied **stops
+> the deploy** rather than letting two environments drift apart; and a database that the
+> old `initdb.d` path already built is *adopted* rather than re-run (`001_init.sql` is
+> not re-runnable — its `CREATE TYPE` statements are unguarded).
+>
+> Adding one: drop `004_whatever.sql` into `backend/migrations/`. Do **not** mount it
+> anywhere. If it both adds an enum value and uses it, PostgreSQL will not allow that in
+> one transaction, so give the file a first line of `-- migrate: no-transaction` and make
+> it idempotent.
+>
+> To run it on its own, without restarting anything else:
 >
 > ```bash
-> docker compose -f docker-compose.yml -f docker-compose.prod.yml \
->   exec -T postgres psql -U ongero -d ongero < backend/migrations/00X_whatever.sql
+> docker compose -f docker-compose.yml -f docker-compose.prod.yml up migrate
 > ```
 
 ## Step 10 — Verify

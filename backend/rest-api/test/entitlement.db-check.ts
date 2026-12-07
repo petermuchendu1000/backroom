@@ -8,7 +8,7 @@
  *
  * Not part of CI: it needs a database.
  *
- *   createdb backroom && psql -d backroom -f backend/migrations/init.sql \
+ *   createdb backroom && psql -d backroom -f backend/migrations/001_init.sql \
  *     -f backend/migrations/002_mpesa_payments.sql
  *   npx ts-node test/entitlement.db-check.ts
  */

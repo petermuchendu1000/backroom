@@ -19,16 +19,48 @@ services:
       - "5432:5432"
     volumes:
       - postgres_data:/var/lib/postgresql/data
-      # Numbered so Postgres runs them in order: it executes the files in
-      # docker-entrypoint-initdb.d alphabetically, and payments references users.
-      - ./backend/migrations/init.sql:/docker-entrypoint-initdb.d/01-init.sql:ro
-      - ./backend/migrations/002_mpesa_payments.sql:/docker-entrypoint-initdb.d/02-mpesa-payments.sql:ro
-      - ./backend/migrations/003_payment_gateways.sql:/docker-entrypoint-initdb.d/03-payment-gateways.sql:ro
+      # NOTE: backend/migrations is deliberately NOT mounted into
+      # docker-entrypoint-initdb.d any more. Postgres runs that directory only
+      # when it initialises an EMPTY data directory, so on every box whose
+      # volume already existed the files were silently skipped — no error, an
+      # empty schema. The `migrate` service below applies them instead, on
+      # every start, to a database in any state. Mounting them in both places
+      # would run a new migration twice on a fresh volume.
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-backroom} -d ${POSTGRES_DB:-backroom}"]
       interval: 10s
       timeout: 5s
       retries: 5
+
+  # ============================================
+  # MIGRATE — brings the schema up to date, then exits
+  # ============================================
+  # Runs to completion before rest-api starts, and the API does not start if it
+  # fails. See deploy/migrate.sh for what it guarantees; deploy/test-migrations.sh
+  # proves it, starting with a red control.
+  #
+  # Reuses the postgres image rather than pulling a third one: it is already
+  # here, and all this needs is psql and sha256sum. Same argument as the
+  # cert-sync service in docker-compose.prod.yml.
+  migrate:
+    image: postgres:15-alpine
+    container_name: ongero-migrate
+    # A one-shot job, not a service. Restarting it on exit would loop forever.
+    restart: "no"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      PGHOST: postgres
+      PGPORT: 5432
+      PGUSER: ${POSTGRES_USER:-backroom}
+      PGPASSWORD: ${POSTGRES_PASSWORD:-backroom_dev_password}
+      PGDATABASE: ${POSTGRES_DB:-backroom}
+    volumes:
+      - ./backend/migrations:/migrations:ro
+      - ./deploy/migrate.sh:/usr/local/bin/migrate.sh:ro
+    entrypoint: ["/bin/sh", "/usr/local/bin/migrate.sh"]
+    command: []
 
   # ============================================
   # REDIS — Cache, queues, presence, pub/sub
@@ -149,6 +181,12 @@ services:
         condition: service_healthy
       redis:
         condition: service_healthy
+      # The API must not serve a request against a schema that is behind the
+      # code. service_completed_successfully means exactly that: if migrate
+      # exits non-zero, this container never starts and `docker compose up`
+      # reports it, instead of the first chat insert failing at 3am.
+      migrate:
+        condition: service_completed_successfully
     environment:
       - NODE_ENV=development
       - PORT=8080

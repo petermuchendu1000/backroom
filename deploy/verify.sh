@@ -378,9 +378,12 @@ fi
 # -------------------------------------------------------------------------
 head_ "7. Database schema is present"
 # -------------------------------------------------------------------------
-# The migrations are mounted into docker-entrypoint-initdb.d, which Postgres runs
-# ONLY when it initialises an empty data directory. If the volume already existed
-# when you first started the stack, they never ran and these tables are missing.
+# The migrations used to be mounted into docker-entrypoint-initdb.d, which Postgres
+# runs ONLY when it initialises an empty data directory: if the volume already
+# existed, they never ran and these tables were missing, silently. The `migrate`
+# service now applies them on every start, so these checks are no longer the only
+# thing standing between a stale volume and a runtime failure — but they stay,
+# because they test the schema itself rather than the runner's opinion of it.
 for tbl in users subscriptions payments; do
   n=$(docker compose -f docker-compose.yml -f docker-compose.prod.yml \
         exec -T postgres psql -U "${POSTGRES_USER:-ongero}" -d "${POSTGRES_DB:-ongero}" \
@@ -406,6 +409,52 @@ for col in provider reference; do
     bad "column payments.$col is MISSING — 03-payment-gateways.sql did not run against this volume"
   fi
 done
+
+# -------------------------------------------------------------------------
+head_ "7a. Every migration on disk has been applied to this database"
+# -------------------------------------------------------------------------
+# The checks above name three tables and two columns by hand. That does not
+# scale: the next migration is invisible to them until someone remembers to add
+# a probe. The ledger closes that gap — it is a list of what this database has
+# actually had done to it, so it can be compared against the directory.
+PSQL_V="docker compose -f docker-compose.yml -f docker-compose.prod.yml exec -T postgres psql -U ${POSTGRES_USER:-ongero} -d ${POSTGRES_DB:-ongero} -tAc"
+
+led=$($PSQL_V "SELECT to_regclass('public.schema_migrations') IS NOT NULL" | tr -d '[:space:]')
+if [ "$led" = "t" ]; then
+  ok "the schema_migrations ledger exists"
+
+  # Compare the directory with the ledger. Anything on disk and not in the
+  # ledger is a migration this database has never had.
+  missing=""
+  for f in backend/migrations/*.sql; do
+    b=$(basename "$f")
+    n=$($PSQL_V "SELECT count(*) FROM schema_migrations WHERE filename='$b'" | tr -d '[:space:]')
+    [ "$n" = "1" ] || missing="$missing $b"
+  done
+  if [ -z "$missing" ]; then
+    ok "every migration in backend/migrations/ is recorded as applied"
+  else
+    bad "NOT applied to this database:$missing — run the migrate service: docker compose -f docker-compose.yml -f docker-compose.prod.yml up migrate"
+  fi
+
+  # And the reverse: a file whose bytes no longer match what was applied. Two
+  # environments built from the same repo at different times are then running
+  # different schemas, which is the failure this is cheapest to catch here.
+  drift=""
+  for f in backend/migrations/*.sql; do
+    b=$(basename "$f")
+    disk=$(sha256sum "$f" | cut -d' ' -f1)
+    rec=$($PSQL_V "SELECT coalesce(max(sha256),'') FROM schema_migrations WHERE filename='$b'" | tr -d '[:space:]')
+    [ -z "$rec" ] || [ "$rec" = "$disk" ] || drift="$drift $b"
+  done
+  if [ -z "$drift" ]; then
+    ok "no applied migration has been edited since it ran"
+  else
+    bad "edited since they were applied:$drift — this database and one built fresh from the repo are now different schemas"
+  fi
+else
+  bad "no schema_migrations ledger — the migrate service has never completed against this database. Run: docker compose -f docker-compose.yml -f docker-compose.prod.yml up migrate"
+fi
 
 # -------------------------------------------------------------------------
 head_ "7b. Redis will survive losing the machine"

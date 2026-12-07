@@ -14,7 +14,7 @@
  * Not part of CI: it needs a database.
  *
  *   createdb ongero_check
- *   psql -d ongero_check -f backend/migrations/init.sql \
+ *   psql -d ongero_check -f backend/migrations/001_init.sql \
  *     -f backend/migrations/002_mpesa_payments.sql \
  *     -f backend/migrations/003_payment_gateways.sql
  *   PGDATABASE=ongero_check npx ts-node test/palpluss-webhook.db-check.ts

@@ -62,7 +62,7 @@ redis-cli ping
 
 ## Database Schema
 
-The initial schema is in `backend/migrations/init.sql` and includes:
+The initial schema is in `backend/migrations/001_init.sql` and includes:
 
 | Table | Description |
 |-------|-------------|

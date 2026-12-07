@@ -6,7 +6,7 @@
  * query return shape, and a sweep that silently downgraded nobody.
  *
  *   createdb backroom
- *   psql -d backroom -f backend/migrations/init.sql
+ *   psql -d backroom -f backend/migrations/001_init.sql
  *   psql -d backroom -f backend/migrations/002_mpesa_payments.sql
  *   PGHOST=127.0.0.1 PGPORT=5432 PGUSER=postgres PGPASSWORD=... \
  *     npx ts-node test/subscriptions.db-check.ts
