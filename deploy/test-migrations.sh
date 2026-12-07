@@ -1055,9 +1055,14 @@ check "...leaving that conversation with its two members" "2" \
 sql_fails "a THIRD member is refused — as a listener" "23505" "$db" \
   "INSERT INTO conversation_members (conversation_id, user_id, role)
      VALUES ('$MP_CONV1', '$MP_C', 'listener')"
+# A DIFFERENT USER, and that is not cosmetic. MEASURED: with $MP_C reused here, this
+# assertion passed against a schema with the constraint REMOVED — because the listener
+# insert above had then succeeded, so $MP_C was already a member and the insert collided
+# with PRIMARY KEY (conversation_id, user_id) instead. It raised 23505 either way and
+# proved nothing about the cap. $MP_D is a member of no conversation at this point.
 sql_fails "a THIRD member is refused — as a sharer too" "23505" "$db" \
   "INSERT INTO conversation_members (conversation_id, user_id, role)
-     VALUES ('$MP_CONV1', '$MP_C', 'sharer')"
+     VALUES ('$MP_CONV1', '$MP_D', 'sharer')"
 check "and the refusals left the two legitimate members untouched" "2" \
   "$(psql -d "$db" -tAc "SELECT count(*) FROM conversation_members WHERE conversation_id='$MP_CONV1'")"
 

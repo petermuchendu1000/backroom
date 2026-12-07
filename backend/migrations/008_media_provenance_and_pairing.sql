@@ -135,7 +135,7 @@
 -- =========================================================== (1) provenance
 
 ALTER TABLE report_evidence
-  ADD COLUMN source_media_id UUID REFERENCES conversation_media(id) ON DELETE SET NULL;
+  ADD COLUMN source_media_id UUID;
 
 -- A text evidence row has no media original: one row holds one artefact
 -- (report_evidence_one_artefact, 007_chat_threads.sql:392-394), and a body copied from
@@ -165,6 +165,27 @@ COMMENT ON COLUMN report_evidence.source_media_id IS
 
 -- ============================================================ (2) two members
 
+-- BEFORE DEPLOYING THIS TO A DATABASE THAT ALREADY HAS 007, RUN THIS. Adding a UNIQUE
+-- constraint builds an index over the rows already there, so an existing conversation
+-- with a duplicated role makes the whole migration fail. MEASURED on PG 15.20 against a
+-- database built from 001..007 and seeded with a three-member conversation:
+--
+--   ERROR:  could not create unique index "conversation_members_one_per_role"
+--   DETAIL:  Key (conversation_id, role)=(a1000000-...-00000000000e, listener) is duplicated.
+--   [migrate] FATAL: 008_... failed and was rolled back. The database is unchanged by it
+--             and the ledger has no row for it.
+--
+-- So the failure mode is SAFE — one transaction, rolled back, no ledger row, re-runnable
+-- once the data is fixed — but it is a failed deploy, and the operator should know which
+-- rows to look at rather than reading it off a FATAL line:
+--
+--   SELECT conversation_id, role, count(*), array_agg(user_id)
+--     FROM conversation_members GROUP BY 1, 2 HAVING count(*) > 1;
+--
+-- Expected to return zero rows at HEAD: CREATE_CONVERSATION inserts exactly one of each
+-- role (conversations.sql.ts:109-117) and no other code path writes this table, so the
+-- third row is reachable only by hand. That is a claim about the code at this commit,
+-- not a guarantee about a database somebody has been poking at.
 ALTER TABLE conversation_members
   ADD CONSTRAINT conversation_members_one_per_role UNIQUE (conversation_id, role);
 

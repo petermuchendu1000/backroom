@@ -157,7 +157,7 @@ jobs:
       # A floor, for the same reason the Go, rest-api and Android jobs carry one:
       # test-migrations.sh exits non-zero on any FAIL, but it exits 0 for a suite that
       # has quietly stopped running checks, so a green tick does not prove the suite
-      # ran. 145 PASS lines on this commit, counted by this same grep. Raise it in the
+      # ran. 169 PASS lines on this commit, counted by this same grep. Raise it in the
       # same commit that adds checks.
       #
       # pipefail is required: without it `tee` returns 0 and a real failure is
@@ -170,7 +170,7 @@ jobs:
           sh deploy/test-migrations.sh 2>&1 | tee "$log"
           passed=$(sed -e 's/\x1b\[[0-9;]*m//g' "$log" | grep -c '^  PASS')
           echo "migrations: $passed check(s) passed"
-          test "$passed" -ge 145
+          test "$passed" -ge 169
 
   rest-api:
     name: rest-api (NestJS)
@@ -274,7 +274,7 @@ jobs:
       # passing one, so jest exiting 1 on "No tests found" is the behaviour we want.
       # Same guard as the Go and Android jobs, for the same reason: `npm test` exits 0
       # for a spec file that has quietly stopped collecting tests, so BUILD SUCCESSFUL
-      # does not prove the suite ran. 235 across 12 suites on this commit, measured by
+      # does not prove the suite ran. 363 across 17 suites on this commit, measured by
       # this same awk line against a unix-socket PostgreSQL 15.20 after the
       # integration pass. Raise it in the same commit that adds tests -- it sat at 127
       # while the suite grew to 225, which would have let 98 tests disappear without
@@ -319,7 +319,7 @@ jobs:
           npm test 2>&1 | tee "$log"
           total=$(awk '/^Tests:/ {for (i = 1; i <= NF; i++) if ($i == "total") print $(i-1)}' "$log" | tail -1)
           echo "Jest: ${total:-0} test(s) total"
-          test "${total:-0}" -ge 235
+          test "${total:-0}" -ge 363
 
   android:
     name: app (Android unit tests)

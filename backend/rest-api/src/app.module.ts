@@ -15,6 +15,7 @@ import { CallsModule } from './modules/calls/calls.module';
 import { FeedbackModule } from './modules/feedback/feedback.module';
 import { ReportsModule } from './modules/reports/reports.module';
 import { ConversationsModule } from './modules/conversations/conversations.module';
+import { MediaModule } from './modules/media/media.module';
 import { SubscriptionsModule } from './modules/subscriptions/subscriptions.module';
 import { PaymentsModule } from './modules/payments/payments.module';
 import { NotificationsModule } from './modules/notifications/notifications.module';
@@ -46,6 +47,10 @@ import { HealthModule } from './modules/health/health.module';
     FeedbackModule,
     ReportsModule,
     ConversationsModule,
+    // The writer conversation_media.purge_at never had. Without this line the
+    // upload and fetch routes 404, the table stays empty, and the published
+    // 30-day media promise is about nothing.
+    MediaModule,
     SubscriptionsModule,
     PaymentsModule,
     NotificationsModule,
