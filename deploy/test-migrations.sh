@@ -22,6 +22,57 @@ REPO=$(dirname "$HERE")
 MIGRATE="$HERE/migrate.sh"
 REAL_MIGRATIONS="$REPO/backend/migrations"
 
+# Every number below that counts migrations is DERIVED from the directory, never
+# typed. This suite copies the real migrations directory and writes its own probe
+# files into the copy, so a typed count or a typed probe number silently becomes
+# wrong the day someone adds a migration — and it does not fail with "the count
+# moved", it fails with a dozen unrelated-looking assertions across four cases.
+#
+# That has now happened twice. Once when 004_conversation_controls.sql was added
+# (62 passed became 48 passed / 14 failed), and once when the probes were renumbered
+# from 004 to 005 to dodge it — which only moved the collision to the next
+# migration, and 005 was the very next one written. A comment saying "keep probe
+# numbers ahead of the highest real migration" is a discipline; this is a mechanism.
+#
+# LC_ALL=C so the glob below and migrate.sh agree on order: migrate.sh applies in
+# C-collation filename order, and a suite that enumerated them differently would
+# assert against a sequence the runner never produces.
+LC_ALL=C
+export LC_ALL
+
+REAL_FILES=""
+REAL_N=0
+REAL_MAX=0
+for _f in "$REAL_MIGRATIONS"/[0-9][0-9][0-9]_*.sql; do
+  [ -e "$_f" ] || continue
+  _b=${_f##*/}
+  REAL_FILES="$REAL_FILES $_b"
+  REAL_N=$((REAL_N + 1))
+  _n=${_b%%_*}
+  # Strip leading zeros by hand: $((008)) is an octal error in POSIX sh.
+  while : ; do
+    case $_n in 0?*) _n=${_n#0} ;; *) break ;; esac
+  done
+  [ "$_n" -gt "$REAL_MAX" ] && REAL_MAX=$_n
+done
+[ "$REAL_N" -gt 0 ] || { printf 'no migrations found in %s\n' "$REAL_MIGRATIONS" >&2; exit 1; }
+
+# A number no real migration has, so a probe written into a copy of the real
+# directory can never collide with one.
+PROBE=$(printf '%03d' $((REAL_MAX + 1)))
+
+# The ledger string ledger_in should return when the first $1 files were adopted
+# (recorded as already-present) and every later one was applied.
+expect_ledger() {
+  _want=$1; _i=0; _out=""
+  for _lf in $REAL_FILES; do
+    _i=$((_i + 1))
+    if [ "$_i" -le "$_want" ]; then _v=true; else _v=false; fi
+    if [ -z "$_out" ]; then _out="$_lf:$_v"; else _out="$_out,$_lf:$_v"; fi
+  done
+  printf '%s' "$_out"
+}
+
 WORK="${TMPDIR:-/tmp}/ongero-migrate-tests.$$"
 mkdir -p "$WORK"
 trap 'rm -rf "$WORK"' EXIT INT TERM
@@ -135,9 +186,9 @@ head_ "1. An empty database gets the whole schema"
 db=$(newdb)
 run_migrate "$db" "$REAL_MIGRATIONS"
 check "exits 0" "0" "$RC"
-contains "reports 4 applied" "4 applied" "$OUT"
-check "ledger records all four as run, not adopted" \
-  "001_init.sql:false,002_mpesa_payments.sql:false,003_payment_gateways.sql:false,004_conversation_controls.sql:false" "$(ledger_in "$db")"
+contains "reports $REAL_N applied" "$REAL_N applied" "$OUT"
+check "ledger records all $REAL_N as run, not adopted" \
+  "$(expect_ledger 0)" "$(ledger_in "$db")"
 t=$(tables_in "$db")
 contains "users exists" "users" "$t"
 contains "payments exists" "payments" "$t"
@@ -151,7 +202,7 @@ before=$(psql -d "$db" -tAc "SELECT string_agg(filename || applied_at::text, '|'
 run_migrate "$db" "$REAL_MIGRATIONS"
 check "exits 0" "0" "$RC"
 contains "reports 0 applied" "0 applied" "$OUT"
-contains "reports 4 already current" "4 already current" "$OUT"
+contains "reports $REAL_N already current" "$REAL_N already current" "$OUT"
 after=$(psql -d "$db" -tAc "SELECT string_agg(filename || applied_at::text, '|' ORDER BY filename) FROM schema_migrations")
 check "no ledger row was rewritten" "$before" "$after"
 dropdb_ "$db"
@@ -172,9 +223,9 @@ done
 run_migrate "$db" "$REAL_MIGRATIONS"
 check "exits 0" "0" "$RC"
 contains "reports 3 adopted" "3 adopted" "$OUT"
-contains "applies the post-ledger migrations instead of adopting them" "1 applied" "$OUT"
-check "ledger marks the three pre-ledger files adopted, 004 applied" \
-  "001_init.sql:true,002_mpesa_payments.sql:true,003_payment_gateways.sql:true,004_conversation_controls.sql:false" "$(ledger_in "$db")"
+contains "applies the post-ledger migrations instead of adopting them" "$((REAL_N - 3)) applied" "$OUT"
+check "ledger marks the three pre-ledger files adopted, the rest applied" \
+  "$(expect_ledger 3)" "$(ledger_in "$db")"
 contains "says it did not run them" "not run" "$OUT"
 dropdb_ "$db"
 
@@ -188,9 +239,9 @@ psql -v ON_ERROR_STOP=1 -q -d "$db" -f "$REAL_MIGRATIONS/001_init.sql" >/dev/nul
 run_migrate "$db" "$REAL_MIGRATIONS"
 check "exits 0" "0" "$RC"
 contains "adopts exactly one" "1 adopted" "$OUT"
-contains "applies exactly three" "3 applied" "$OUT"
+contains "applies everything after 001" "$((REAL_N - 1)) applied" "$OUT"
 check "001_init.sql adopted, the rest applied" \
-  "001_init.sql:true,002_mpesa_payments.sql:false,003_payment_gateways.sql:false,004_conversation_controls.sql:false" "$(ledger_in "$db")"
+  "$(expect_ledger 1)" "$(ledger_in "$db")"
 check "payments table now exists" "t" \
   "$(psql -tAc "SELECT to_regclass('public.payments') IS NOT NULL" -d "$db")"
 dropdb_ "$db"
@@ -217,13 +268,13 @@ db=$(newdb)
 cp -r "$REAL_MIGRATIONS" "$WORK/m6"
 run_migrate "$db" "$WORK/m6"
 check "baseline run succeeds" "0" "$RC"
-# 005, not 004: the probes in this suite are written into a copy of the REAL
-# migrations directory, and migrate.sh refuses two files with the same number
+# $PROBE, computed at the top of this file: these probes go into a copy of the
+# REAL migrations directory, and migrate.sh refuses two files with the same number
 # (case 9a is the test for that refusal). A probe numbered the same as a real
-# migration does not test "a new migration is picked up" — it tests the
-# duplicate-number refusal, from the wrong case. Keep probe numbers ahead of
-# the highest real migration.
-cat > "$WORK/m6/005_chat_probe.sql" <<'SQL'
+# migration would not test "a new migration is picked up" — it would test the
+# duplicate-number refusal, from the wrong case, and take a dozen other assertions
+# down with it.
+cat > "$WORK/m6/${PROBE}_chat_probe.sql" <<'SQL'
 CREATE TABLE chat_probe (id UUID PRIMARY KEY DEFAULT uuid_generate_v4());
 SQL
 run_migrate "$db" "$WORK/m6"
@@ -231,7 +282,7 @@ check "exits 0" "0" "$RC"
 contains "applies exactly one" "1 applied" "$OUT"
 check "the new table exists" "t" \
   "$(psql -tAc "SELECT to_regclass('public.chat_probe') IS NOT NULL" -d "$db")"
-check "and only it was added to the ledger" "5" \
+check "and only it was added to the ledger" "$((REAL_N + 1))" \
   "$(psql -d "$db" -tAc 'SELECT count(*) FROM schema_migrations')"
 dropdb_ "$db"
 
@@ -240,7 +291,7 @@ head_ "7. A failing migration leaves nothing behind"
 # =====================================================================
 db=$(newdb)
 cp -r "$REAL_MIGRATIONS" "$WORK/m7"
-cat > "$WORK/m7/005_broken.sql" <<'SQL'
+cat > "$WORK/m7/${PROBE}_broken.sql" <<'SQL'
 CREATE TABLE should_not_survive (i int);
 SELECT 1/0;
 SQL
@@ -249,13 +300,13 @@ if [ "$RC" -ne 0 ]; then ok "refuses (exit $RC)"; else no "reported SUCCESS on a
 check "the failed migration's table does not exist" "f" \
   "$(psql -tAc "SELECT to_regclass('public.should_not_survive') IS NOT NULL" -d "$db")"
 check "and it has no ledger row" "0" \
-  "$(psql -d "$db" -tAc "SELECT count(*) FROM schema_migrations WHERE filename='005_broken.sql'")"
-check "the four that came before it did commit" "4" \
+  "$(psql -d "$db" -tAc "SELECT count(*) FROM schema_migrations WHERE filename='${PROBE}_broken.sql'")"
+check "the $REAL_N that came before it did commit" "$REAL_N" \
   "$(psql -d "$db" -tAc 'SELECT count(*) FROM schema_migrations')"
 contains "says nothing needs undoing" "nothing needs undoing" "$OUT"
 
 # fix it and re-run — the retry must work without manual cleanup
-cat > "$WORK/m7/005_broken.sql" <<'SQL'
+cat > "$WORK/m7/${PROBE}_broken.sql" <<'SQL'
 CREATE TABLE now_fixed (i int);
 SQL
 run_migrate "$db" "$WORK/m7"
@@ -277,8 +328,8 @@ cp -r "$REAL_MIGRATIONS" "$WORK/m7a"
 run_migrate "$db" "$WORK/m7a"
 check "baseline run succeeds" "0" "$RC"
 psql -v ON_ERROR_STOP=1 -q -d "$db" -c \
-  "ALTER TABLE schema_migrations ADD CONSTRAINT no_probe CHECK (filename <> '005_atomic_probe.sql')" >/dev/null
-cat > "$WORK/m7a/005_atomic_probe.sql" <<'SQL'
+  "ALTER TABLE schema_migrations ADD CONSTRAINT no_probe CHECK (filename <> '${PROBE}_atomic_probe.sql')" >/dev/null
+cat > "$WORK/m7a/${PROBE}_atomic_probe.sql" <<'SQL'
 CREATE TABLE atomic_probe (i int);
 SQL
 run_migrate "$db" "$WORK/m7a"
@@ -361,6 +412,78 @@ rm "$WORK/m9a/003_duplicate_number.sql"
 
 run_migrate "$db" "$WORK/m9a"
 check "and the same directory, once corrected, applies cleanly" "0" "$RC"
+dropdb_ "$db"
+
+# =====================================================================
+head_ "9b. Delete Account: nothing in the schema blocks deleting a user"
+# =====================================================================
+# DELETE /api/v1/users/me is only as good as the foreign keys pointing at
+# users(id). Two separate defects have shipped here already: the `reports` actor
+# columns let a stranger make you permanently undeletable by reporting you, and
+# calls_sharer_id_fkey then made deletion impossible for anyone who had ever had
+# a call — which is every user of a voice-support app. Neither was caught by the
+# service tests, because those mock the repository and never touch a constraint.
+#
+# The last assertion in this case is the one that matters long-term: it does not
+# name the five FKs that were fixed, it asserts that NO foreign key to users(id)
+# is left blocking. A future migration that adds one fails here.
+db=$(newdb)
+run_migrate "$db" "$REAL_MIGRATIONS"
+check "baseline run succeeds" "0" "$RC"
+
+psql -v ON_ERROR_STOP=1 -q -d "$db" >/dev/null <<'SQL'
+INSERT INTO users (id) VALUES
+  ('11111111-1111-1111-1111-111111111111'),
+  ('22222222-2222-2222-2222-222222222222');
+INSERT INTO calls (sharer_id, listener_id)
+  VALUES ('11111111-1111-1111-1111-111111111111','22222222-2222-2222-2222-222222222222');
+INSERT INTO feedbacks (call_id, by_user_id, rating)
+  SELECT id, '11111111-1111-1111-1111-111111111111', 'helped' FROM calls LIMIT 1;
+INSERT INTO audit_logs (event_type, user_id)
+  VALUES ('test.event', '11111111-1111-1111-1111-111111111111');
+INSERT INTO shares (sharer_id, topic, tone, preview_text, duration_minutes, matched_listener_id)
+  VALUES ('22222222-2222-2222-2222-222222222222','t','calm','p',5,'11111111-1111-1111-1111-111111111111');
+INSERT INTO reports (reporter_user_id, reported_user_id, reason)
+  VALUES ('22222222-2222-2222-2222-222222222222','11111111-1111-1111-1111-111111111111','other');
+SQL
+seed_rc=$?
+# The seed must be asserted before anything is measured: if it silently failed, every
+# count below would read zero and the case would pass having tested nothing.
+check "the fixture actually inserted" "0" "$seed_rc"
+check "one call, one feedback, one audit row, one share, one report" "1,1,1,1,1" \
+  "$(psql -d "$db" -tAc "SELECT (SELECT count(*) FROM calls) || ',' || (SELECT count(*) FROM feedbacks) || ',' || (SELECT count(*) FROM audit_logs WHERE event_type='test.event') || ',' || (SELECT count(*) FROM shares) || ',' || (SELECT count(*) FROM reports)")"
+
+# In an `if`, not bare: this file runs under `set -eu` (:17), and the whole point of
+# this case is that the DELETE fails when the schema is wrong. A bare failing command
+# would kill the script, so the case would take the trailer and every later case down
+# with it instead of printing one FAIL line.
+if psql -v ON_ERROR_STOP=1 -q -d "$db" \
+     -c "DELETE FROM users WHERE id='11111111-1111-1111-1111-111111111111'" >/dev/null 2>&1
+then ok "the user can be deleted at all"
+else no "a user with a call, feedback, audit entry, share and report cannot be deleted"; fi
+
+check "the call row survives, with the leaver anonymised and the peer untouched" "t" \
+  "$(psql -d "$db" -tAc "SELECT sharer_id='00000000-0000-0000-0000-000000000000' AND listener_id='22222222-2222-2222-2222-222222222222' FROM calls")"
+check "the feedback survives with its author nulled" "t" \
+  "$(psql -d "$db" -tAc "SELECT by_user_id IS NULL FROM feedbacks")"
+check "the audit entry survives with its actor nulled" "t" \
+  "$(psql -d "$db" -tAc "SELECT user_id IS NULL FROM audit_logs WHERE event_type='test.event'")"
+check "the share survives with its match nulled" "t" \
+  "$(psql -d "$db" -tAc "SELECT matched_listener_id IS NULL FROM shares")"
+check "the report survives with the reported user nulled" "t" \
+  "$(psql -d "$db" -tAc "SELECT reported_user_id IS NULL AND reporter_user_id IS NOT NULL FROM reports")"
+
+check "no foreign key to users(id) is left blocking a delete" "" \
+  "$(psql -d "$db" -tAc "SELECT string_agg(c.conname, ',' ORDER BY c.conname) FROM pg_constraint c JOIN pg_class t ON t.oid = c.confrelid WHERE t.relname='users' AND c.contype='f' AND c.confdeltype = 'a'")"
+
+# The tombstone exists, cannot authenticate, and cannot itself be deleted while a
+# call still points at it — deleting it would try to set the default to the row
+# being removed.
+check "the tombstone is present and suspended" "t" \
+  "$(psql -d "$db" -tAc "SELECT is_suspended FROM users WHERE id='00000000-0000-0000-0000-000000000000'")"
+if psql -q -d "$db" -c "DELETE FROM users WHERE id='00000000-0000-0000-0000-000000000000'" >/dev/null 2>&1
+then no "the tombstone was deleted, leaving call rows pointing at nothing"
+else ok "the tombstone cannot be deleted out from under the rows that point at it"; fi
 dropdb_ "$db"
 
 # =====================================================================
