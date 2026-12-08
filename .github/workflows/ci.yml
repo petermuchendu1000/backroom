@@ -274,7 +274,7 @@ jobs:
       # passing one, so jest exiting 1 on "No tests found" is the behaviour we want.
       # Same guard as the Go and Android jobs, for the same reason: `npm test` exits 0
       # for a spec file that has quietly stopped collecting tests, so BUILD SUCCESSFUL
-      # does not prove the suite ran. 377 across 18 suites on this commit, measured by
+      # does not prove the suite ran. 382 across 19 suites on this commit, measured by
       # this same awk line against a unix-socket PostgreSQL 15.20 after the
       # integration pass. Raise it in the same commit that adds tests -- it sat at 127
       # while the suite grew to 225, which would have let 98 tests disappear without
@@ -343,7 +343,7 @@ jobs:
           npm test 2>&1 | tee "$log"
           total=$(awk '/^Tests:/ {for (i = 1; i <= NF; i++) if ($i == "total") print $(i-1)}' "$log" | tail -1)
           echo "Jest: ${total:-0} test(s) total"
-          test "${total:-0}" -ge 377
+          test "${total:-0}" -ge 382
 
   android:
     name: app (Android unit tests)

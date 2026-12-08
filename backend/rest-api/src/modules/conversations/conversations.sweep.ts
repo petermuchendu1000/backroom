@@ -85,12 +85,14 @@ const UNARMED_BACKSTOP = '9 days';
 /**
  * How long a closed-and-kept conversation's tombstone is held before the row goes.
  *
- * THIS IS A DEFAULT, PENDING OWNER CONFIRMATION — NOT A SETTLED NUMBER. It is the one
- * decision still formally open (OWNER-DECISIONS.md, "STILL UNANSWERED"): the ruling
- * proposed 30 days on the grounds that it adds no figure the privacy page must not
- * already state, and the owner was asked to default to it and flag it in the copy review
- * rather than block on it. If the owner answers differently, THIS LITERAL IS THE ONLY
- * PLACE THAT CHANGES.
+ * ANSWERED AND SETTLED: the owner confirmed 30 days. It was the last of the chat
+ * decisions still formally open (it stood as "STILL UNANSWERED" in OWNER-DECISIONS.md
+ * with 30 days as a default to use and flag), and the ruling had proposed 30 on the
+ * grounds that it adds no figure the privacy page must not already state. It now
+ * matches OUTBOX_BACKSTOP below, so the published page carries one number rather
+ * than two that a reader would have to tell apart.
+ *
+ * Still the only place the literal lives, so changing it later remains a one-line edit.
  */
 const TOMBSTONE_HOLD = '30 days';
 

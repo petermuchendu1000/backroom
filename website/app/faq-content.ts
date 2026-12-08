@@ -21,7 +21,7 @@ export const questions = [
   },
   {
     question: "Who can use Ongero?",
-    answer: "You can use Ongero if you’re 13 or older. The core voice support experience is free.",
+    answer: "You can use Ongero if you’re 18 or older. The core voice support experience is free.",
   },
   {
     question: "Can I get professional help through Ongero?",

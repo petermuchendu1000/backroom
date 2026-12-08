@@ -48,7 +48,7 @@ export default function TermsPage() {
           title: "Eligibility",
           content: (
             <>
-              <p>You must be at least 13 years old to use Ongero.</p>
+              <p>You must be at least 18 years old to use Ongero.</p>
             </>
           ),
         },

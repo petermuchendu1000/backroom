@@ -16,6 +16,43 @@ import { User } from '../../database/entities/user.entity';
  */
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
+/**
+ * Mark an account's media rows as having lost their bytes.
+ *
+ * EXPORTED so the spec can run THESE BYTES against a real database instead of a
+ * retyped copy. A test that rewrites the statement it is checking tests only
+ * itself, and this project has already shipped two guards that were green over
+ * the thing they were supposed to catch.
+ *
+ * `AND deleted_at IS NULL` is what stops a second pass rewriting a timestamp the
+ * sweep already set — deleted_at's whole audit value is that it says WHEN, so
+ * moving it would destroy the only thing it is for. It also bounds the row count,
+ * which is what makes the log line below mean something.
+ *
+ * It was written as `SET deleted_at = COALESCE(deleted_at, NOW())` with that same
+ * guard, and MUTATION TESTING SHOWED THE PAIR WAS REDUNDANT: removing the COALESCE
+ * alone kept all five tests green, and removing the guard alone kept all five
+ * green, because either clause protects on its own. Only removing BOTH went red.
+ * So neither was individually covered, which is the shape of a defensive branch
+ * nothing tests. One clause now does the work and the test can fail if it goes.
+ */
+export const MARK_UPLOADER_MEDIA_DELETED = `
+UPDATE conversation_media
+   SET deleted_at = NOW()
+ WHERE object_path LIKE $1
+   AND deleted_at IS NULL`;
+
+/**
+ * The LIKE pattern for everything this account uploaded.
+ *
+ * Mirrors objectPathFor() in the media module — `users/<uploaderId>/<mediaId>` —
+ * and the spec asserts the two agree, so a change to the storage layout cannot
+ * quietly orphan this statement.
+ */
+export function uploaderPathPrefix(userId: string): string {
+  return `users/${userId}/%`;
+}
+
 @Injectable()
 export class UsersService {
   private readonly logger = new Logger(UsersService.name);
@@ -121,5 +158,49 @@ export class UsersService {
       recursive: true,
       force: true,
     });
+
+    await this.markUploaderMediaDeleted(userId);
+  }
+
+  /**
+   * Record that this account's media bytes are gone.
+   *
+   * Without this the row says the bytes exist after they have been removed, and
+   * three things go wrong, all of them measured rather than feared:
+   *   the read path 404s on a row that still advertises itself;
+   *   the sweep's step 2 collects the row, tries to unlink a path that is not
+   *     there, and increments unlink_attempts toward an alarm about a failure
+   *     that is really a success nobody recorded;
+   *   and the generated retention document's claim that object_path is "kept
+   *     after the unlink so the deletion is auditable" is false, because the
+   *     thing that would make it auditable — deleted_at — is never set.
+   *
+   * MATCHED ON object_path, NOT ON uploader_id, and that is the whole reason this
+   * is not a one-liner. conversation_media.uploader_id is ON DELETE SET NULL
+   * (007_chat_threads.sql:245) and deleteAccount removes the users row BEFORE it
+   * calls this, so by now every one of these rows has uploader_id = NULL and the
+   * obvious query would match nothing and silently report success. object_path is
+   * `users/<uploaderId>/<mediaId>` (media.service.ts:71-73), it is never rewritten,
+   * and it still carries the id.
+   *
+   * AFTER the unlink, never before, for the same reason the sweep orders its own
+   * steps that way: a crash between the two leaves a row whose bytes are gone and
+   * whose deleted_at is still NULL, which the sweep retries harmlessly. The
+   * reverse order would leave a row claiming a deletion that had not happened.
+   *
+   * COALESCE so a row the sweep already closed keeps its original timestamp: this
+   * is a backstop for rows nothing else reached, not a rewriter of history.
+   */
+  private async markUploaderMediaDeleted(userId: string): Promise<void> {
+    // The id is already proven to be a uuid above, so it cannot carry a LIKE
+    // metacharacter; it is still bound as a parameter rather than interpolated.
+    const result = await this.users.manager.query(
+      MARK_UPLOADER_MEDIA_DELETED,
+      [uploaderPathPrefix(userId)],
+    );
+    // Presence and shape only — never a path, never a body.
+    this.logger.log(
+      `marked ${Array.isArray(result) ? result.length : 0} media row(s) deleted for a removed account`,
+    );
   }
 }

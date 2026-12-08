@@ -113,8 +113,9 @@ export default function PrivacyPage() {
           content: (
             <>
               <p>
-                Ongero is not intended for users under 13. We do not knowingly
-                collect data from children.
+                Ongero is not intended for users under 18. We do not knowingly
+                collect data from children. We do not ask your age or verify it,
+                so this is a rule we state and cannot enforce.
               </p>
             </>
           ),
