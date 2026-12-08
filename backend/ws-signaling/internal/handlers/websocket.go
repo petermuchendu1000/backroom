@@ -1,6 +1,7 @@
 package handlers
 
 import (
+	"context"
 	"encoding/json"
 	"log"
 	"net/http"
@@ -19,17 +20,33 @@ var upgrader = websocket.Upgrader{
 	},
 }
 
-// WebSocketHandler handles WebSocket connections
-type WebSocketHandler struct {
-	hub          *hub.Hub
-	jwtValidator *auth.JWTValidator
+// DeletedAccounts answers whether a user id belongs to an account that has been
+// deleted. Satisfied by *redis.Client; an interface so the admission tests can
+// drive both answers, and both failures, without a hub.
+type DeletedAccounts interface {
+	IsAccountDeleted(ctx context.Context, userID string) (bool, error)
 }
 
-// NewWebSocketHandler creates a new WebSocket handler
-func NewWebSocketHandler(h *hub.Hub, jwtValidator *auth.JWTValidator) *WebSocketHandler {
+// WebSocketHandler handles WebSocket connections
+type WebSocketHandler struct {
+	hub             *hub.Hub
+	jwtValidator    *auth.JWTValidator
+	deletedAccounts DeletedAccounts
+}
+
+// NewWebSocketHandler creates a new WebSocket handler.
+//
+// deletedAccounts must not be nil: it is the only thing standing between an
+// already-issued token and a deleted account rejoining the matching pool, and a
+// nil-means-skip default is how that guard would quietly stop guarding.
+func NewWebSocketHandler(h *hub.Hub, jwtValidator *auth.JWTValidator, deletedAccounts DeletedAccounts) *WebSocketHandler {
+	if deletedAccounts == nil {
+		panic("handlers: NewWebSocketHandler requires a DeletedAccounts store")
+	}
 	return &WebSocketHandler{
-		hub:          h,
-		jwtValidator: jwtValidator,
+		hub:             h,
+		jwtValidator:    jwtValidator,
+		deletedAccounts: deletedAccounts,
 	}
 }
 
@@ -71,6 +88,31 @@ func (h *WebSocketHandler) Handle(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// A VALID TOKEN IS NOT PROOF THE ACCOUNT STILL EXISTS. Nothing on this path
+	// reads Postgres, so an access token outlives the row it names by up to
+	// JWT_EXPIRES_IN. Admitting that subject would let a deleted account re-enter
+	// the listener pool — and account deletion has just removed the blocks that
+	// were keeping it away from the people who blocked it, so the pairing it would
+	// previously have been skipped for is now allowed. Refuse it.
+	//
+	// FAIL CLOSED on a Redis error, which is the unusual direction for an
+	// availability check and is deliberate. This service cannot do anything
+	// without Redis — the matcher reads its listener set from it — so a client
+	// admitted during a Redis outage could not be matched regardless, and
+	// rejecting it costs a connection that had no use. Treating a timeout as
+	// "probably fine" is exactly the hole this closes.
+	deleted, err := h.deletedAccounts.IsAccountDeleted(r.Context(), userID)
+	if err != nil {
+		log.Printf("🚫 WebSocket rejected: could not check deletion tombstone for %s: %v", userID, err)
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
+		return
+	}
+	if deleted {
+		log.Printf("🚫 WebSocket rejected: account %s was deleted; its token has not expired yet", userID)
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
+		return
+	}
+
 	// Upgrade to WebSocket
 	conn, err := upgrader.Upgrade(w, r, nil)
 	if err != nil {
@@ -101,4 +143,3 @@ func HealthHandler(w http.ResponseWriter, r *http.Request) {
 
 	json.NewEncoder(w).Encode(response)
 }
-

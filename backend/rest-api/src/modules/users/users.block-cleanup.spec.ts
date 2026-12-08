@@ -12,12 +12,33 @@ import configuration from '../../config/configuration';
 import { User } from '../../database/entities/user.entity';
 import { purgeBlocksForDeletedAccount } from '../redis/blocked-users.purge';
 import {
+  purgeDeletedAccountFromRedis,
+  tombstoneTtlSeconds,
+  TOMBSTONE_FALLBACK_SECONDS,
+  TOMBSTONE_MARGIN_SECONDS,
+} from '../redis/deleted-account.purge';
+import {
+  AVAILABLE_LISTENERS_KEY,
   BLOCKED_USERS_PREFIX,
   blockedUsersKey,
+  deletedAccountKey,
+  FCM_TOKEN_PREFIX,
   GO_KEY_CONSTANT,
   GO_KEY_SOURCE,
+  GO_MATCHER_SOURCE,
+  GO_MIRRORED_KEYS,
+  LISTENER_PREFIX,
+  SHARE_DECLINED_PREFIX,
+  SHARE_PREFIX,
+  SHARE_QUEUE_KEY,
+  TEXT_CAPABLE_LISTENERS_KEY,
+  USER_CALL_PREFIX,
 } from '../redis/redis-keys';
-import { REDIS_CLIENT, REDIS_OPTIONS } from '../redis/redis.module';
+import {
+  REDIS_CLIENT,
+  REDIS_OPTIONS,
+  RedisModule,
+} from '../redis/redis.module';
 import { UsersModule } from './users.module';
 import { UsersService } from './users.service';
 
@@ -43,12 +64,25 @@ import { UsersService } from './users.service';
  */
 
 /**
- * A THROWAWAY server, and a db index this file owns, because beforeEach calls
- * FLUSHDB. Point REDIS_TEST_URL at a scratch server or do not set it; it
- * deliberately does NOT fall back to REDIS_URL, which in a deployed environment
- * is the real one.
+ * A THROWAWAY server, and a db index PER JEST WORKER, because beforeEach calls
+ * FLUSHDB and then asserts the database is empty.
+ *
+ * The db index used to be a hard-coded 9, which made two runs sharing one Redis
+ * corrupt each other: a second worker's FLUSHDB lands between this one's flush
+ * and its dbsize check, or its fixture keys show up in this one's SCAN.
+ * Measured: ten runs of this spec in five concurrent pairs failed once, at
+ * `expect(await redis.dbsize()).toBe(0)` — Received: 1 — and a full-suite run
+ * contaminated by stragglers failed with a WRONGTYPE leaking across processes. A
+ * flaky red on a privacy guard is how the guard ends up skipped, so the index is
+ * derived from JEST_WORKER_ID (1-based, so this takes 9, 10, 11, ...).
+ *
+ * Point REDIS_TEST_URL at a scratch server or do not set it; it deliberately
+ * does NOT fall back to REDIS_URL, which in a deployed environment is the real
+ * one. A URL given explicitly keeps its own db — that is the caller's choice.
  */
-const TEST_URL = process.env.REDIS_TEST_URL ?? 'redis://127.0.0.1:6380/9';
+const TEST_DB = 8 + Number(process.env.JEST_WORKER_ID ?? 1);
+const TEST_URL =
+  process.env.REDIS_TEST_URL ?? `redis://127.0.0.1:6380/${TEST_DB}`;
 const START_REDIS =
   "redis-server --port 6380 --daemonize yes --save '' --appendonly no";
 
@@ -121,7 +155,30 @@ describe('a deleted account leaves nothing in the Redis block key space', () => 
     await redis.flushdb();
     // The flush worked, so "the key is absent" below cannot be left over from
     // the previous test.
-    expect(await redis.dbsize()).toBe(0);
+    //
+    // AND IF IT DID NOT, SAY WHY. A bare `expect(dbsize).toBe(0)` here read as
+    // "Expected: 0, Received: 1" with no hint, which is what the measured
+    // cross-run flake looked like: two jest runs sharing one Redis, one
+    // FLUSHDBing between the other's flush and its check, or leaking a
+    // WRONGTYPE fixture key into the other's sweep. This spec needs EXCLUSIVE
+    // use of its logical database — it flushes the whole thing, and the purge
+    // SCANs the whole keyspace, so it cannot be isolated by key prefix. Within
+    // one jest run the db is derived per worker and cannot collide; two
+    // CONCURRENT runs against one server still conflict, and now say so instead
+    // of flaking.
+    const size = await redis.dbsize();
+    if (size !== 0) {
+      throw new Error(
+        `${TEST_URL} was not empty (${size} key(s)) immediately after FLUSHDB. ` +
+          `Something else is writing to this database right now — almost ` +
+          `certainly another run of this spec, or a stray process, sharing the ` +
+          `same server and db index. This spec needs exclusive use of its db: ` +
+          `give the other run its own with REDIS_TEST_URL, e.g. ` +
+          `REDIS_TEST_URL=redis://127.0.0.1:6380/15. Do NOT make this spec ` +
+          `tolerate leftovers: it would then pass on a database it never ` +
+          `actually cleaned.`,
+      );
+    }
   });
 
   /** Seed one blocker's list, straight into Redis, bypassing everything. */
@@ -138,11 +195,12 @@ describe('a deleted account leaves nothing in the Redis block key space', () => 
   // ------------------------------------------------------------------
   describe('the cross-language check on the key prefix', () => {
     let goSource: string;
+    let matcherSource: string;
 
-    beforeAll(async () => {
-      const file = path.join(REPO_ROOT, GO_KEY_SOURCE);
+    async function readGo(rel: string): Promise<string> {
+      const file = path.join(REPO_ROOT, rel);
       try {
-        goSource = await fs.readFile(file, 'utf8');
+        return await fs.readFile(file, 'utf8');
       } catch (err) {
         throw new Error(
           `could not read ${file}: ${(err as Error).message}. That file owns ` +
@@ -150,7 +208,48 @@ describe('a deleted account leaves nothing in the Redis block key space', () => 
             `prefix on nothing but faith.`,
         );
       }
+    }
+
+    beforeAll(async () => {
+      goSource = await readGo(GO_KEY_SOURCE);
+      matcherSource = await readGo(GO_MATCHER_SOURCE);
       expect(goSource.length).toBeGreaterThan(0);
+      expect(matcherSource.length).toBeGreaterThan(0);
+    });
+
+    it('every prefix this side composes a key from matches its Go constant', () => {
+      // The single-prefix test below is the historical one. This covers the rest
+      // of the key space the purge now touches — the tombstone the signalling
+      // service reads at admission, the matching-surface keys, fcm_token — so
+      // adding a key on this side without finding its Go constant fails here
+      // rather than drifting quietly.
+      expect(GO_MIRRORED_KEYS.length).toBeGreaterThanOrEqual(7);
+      for (const { goConstant, value } of GO_MIRRORED_KEYS) {
+        const found = new RegExp(`\\b${goConstant}\\s*=\\s*"([^"]*)"`).exec(
+          goSource,
+        );
+        expect({ goConstant, found: found?.[1] }).toEqual({
+          goConstant,
+          found: value,
+        });
+      }
+    });
+
+    it('the matcher still ASKS whether a block exists, in both directions', () => {
+      // WITHOUT THIS, PREFIX AGREEMENT PROVES NOTHING. A block that is written
+      // and never read is not a block, and the change that would actually
+      // disable blocking is the matcher stopping its two IsUserBlocked calls —
+      // which the client.go-only checks cannot see. matcher.go:243 asks whether
+      // the LISTENER blocked the sharer, :253 whether the SHARER blocked the
+      // listener; one direction alone would silently half-disable it.
+      const calls = matcherSource.match(/IsUserBlocked\(/g) ?? [];
+      expect(calls.length).toBeGreaterThanOrEqual(2);
+      expect(matcherSource).toMatch(
+        /IsUserBlocked\(ctx,\s*listenerID,\s*share\.SharerID\)/,
+      );
+      expect(matcherSource).toMatch(
+        /IsUserBlocked\(ctx,\s*share\.SharerID,\s*listenerID\)/,
+      );
     });
 
     it(`${GO_KEY_CONSTANT} in the Go service is still the prefix this side uses`, () => {
@@ -265,11 +364,76 @@ describe('a deleted account leaves nothing in the Redis block key space', () => 
 
       // Second pass over the same, now-clean database. Same code, nothing left
       // to do, and it says so rather than reporting the same success.
+      // A stranger's set, so "it still looked" has something to see.
+      await block(CAROL, DAVE);
+
       const second = await purgeBlocksForDeletedAccount(redis, DELETED);
       expect(second.ownSetRemoved).toBe(false);
       expect(second.removedFromOtherSets).toBe(0);
-      // It still looked: SCAN completed a full cursor cycle.
-      expect(second.scanSteps).toBeGreaterThanOrEqual(1);
+      // IT STILL LOOKED. `scanSteps >= 1` used to stand here and could not
+      // fail — the sweep is a do/while, so it is at least 1 for every input,
+      // including an empty database. keysScanned is the honest witness: the one
+      // blocked_users:* key that remains came back from SCAN, so a sweep that
+      // was skipped entirely would read 0.
+      expect(second.keysScanned).toBe(1);
+      expect(second.scanSteps).toBe(1);
+    });
+
+    it('normalises an upper-cased uuid instead of silently cleaning nothing', async () => {
+      // UUID_RE is case-insensitive but Redis keys and set members are not, so
+      // an upper-cased id used to compose a key that does not exist: nothing
+      // cleaned, nothing thrown, and deleteAccount logging a successful purge.
+      // Measured before the fix: purge(UPPERCASE) returned
+      // {ownSetRemoved:false, removedFromOtherSets:0} with both halves intact.
+      await block(DELETED, ALICE);
+      await block(ALICE, DELETED);
+      expect(await redis.exists(blockedUsersKey(DELETED))).toBe(1);
+
+      const result = await purgeBlocksForDeletedAccount(
+        redis,
+        DELETED.toUpperCase(),
+      );
+
+      expect(result.ownSetRemoved).toBe(true);
+      expect(result.removedFromOtherSets).toBe(1);
+      expect(await redis.exists(blockedUsersKey(DELETED))).toBe(0);
+      expect(await members(ALICE)).toEqual([]);
+    });
+
+    it('removes an own set that is re-created WHILE the sweep is running', async () => {
+      // THE RACE THE ownKey FILTER USED TO LOSE. The own set was deleted before
+      // the sweep, and the sweep then skipped ownKey by name — so a set
+      // re-created at any point during a multi-step sweep was seen, skipped and
+      // LEFT, while the result still said ownSetRemoved and deleteAccount
+      // logged success. Measured before the fix: 4,000 filler keys (8 steps),
+      // own set re-added 3ms in, result {"ownSetRemoved":true,...}, and
+      // blocked_users:{deleted} still holding its member afterwards.
+      const filler = redis.pipeline();
+      for (let i = 0; i < 4000; i += 1) {
+        filler.sadd(`${BLOCKED_USERS_PREFIX}filler-${i}`, BOB);
+      }
+      await filler.exec();
+      await block(DELETED, ALICE);
+      expect(await redis.exists(blockedUsersKey(DELETED))).toBe(1);
+
+      // A SECOND connection, so the write lands between the sweep's own round
+      // trips rather than after all of them.
+      const intruder = await connectTestRedis();
+      const racer = setTimeout(() => {
+        void intruder.sadd(blockedUsersKey(DELETED), CAROL);
+      }, 3);
+
+      const result = await purgeBlocksForDeletedAccount(redis, DELETED);
+      clearTimeout(racer);
+      // The fixture has to have actually taken more than one step, or the race
+      // had no window and this test proves nothing.
+      expect(result.scanSteps).toBeGreaterThan(1);
+      // Let a write that was already in flight land before the final check.
+      await new Promise((res) => setTimeout(res, 150));
+      intruder.disconnect();
+
+      expect(await redis.smembers(blockedUsersKey(DELETED))).toEqual([]);
+      expect(await redis.exists(blockedUsersKey(DELETED))).toBe(0);
     });
 
     it('uses SCAN, not KEYS: a full pass over many keys takes more than one step', async () => {
@@ -313,6 +477,182 @@ describe('a deleted account leaves nothing in the Redis block key space', () => 
       ).rejects.toThrow('not a uuid');
 
       expect(await members(ALICE)).toEqual([DELETED]);
+    });
+  });
+
+  // ------------------------------------------------------------------
+  // The ORDER: a block may only be erased once the account cannot be matched.
+  // ------------------------------------------------------------------
+  describe('the deleted account is taken out of play before its blocks go', () => {
+    it('writes the tombstone the signalling service reads at admission', async () => {
+      expect(await redis.exists(deletedAccountKey(DELETED))).toBe(0);
+
+      const result = await purgeDeletedAccountFromRedis(redis, DELETED, '15m');
+
+      // WHY THIS KEY DECIDES WHETHER ERASING A BLOCK IS SAFE: ws-signaling
+      // admits a websocket on a valid JWT signature with a non-empty subject
+      // and reads no database (internal/handlers/websocket.go), so a deleted
+      // account's token stays usable for the rest of its life. Without this key
+      // it could reconnect, re-enter the listener pool, and be matched with the
+      // person whose block the sweep below has just removed.
+      expect(await redis.exists(deletedAccountKey(DELETED))).toBe(1);
+      expect(await redis.get(deletedAccountKey(DELETED))).toBe('1');
+
+      // AND IT EXPIRES. A permanent key would be its own durable record of who
+      // once existed — the thing this cleanup is for.
+      const ttl = await redis.ttl(deletedAccountKey(DELETED));
+      expect(ttl).toBeGreaterThan(0);
+      expect(ttl).toBeLessThanOrEqual(15 * 60 + TOMBSTONE_MARGIN_SECONDS);
+      expect(result.tombstoneTtlSeconds).toBe(15 * 60 + TOMBSTONE_MARGIN_SECONDS);
+    });
+
+    it('covers the configured token lifetime, however it is written', () => {
+      // The tombstone's TTL comes from the SAME value that sets the token's, so
+      // raising JWT_EXPIRES_IN cannot leave a window it no longer covers.
+      expect(tombstoneTtlSeconds('15m')).toBe(900 + TOMBSTONE_MARGIN_SECONDS);
+      expect(tombstoneTtlSeconds('2h')).toBe(7200 + TOMBSTONE_MARGIN_SECONDS);
+      expect(tombstoneTtlSeconds('7d')).toBe(604800 + TOMBSTONE_MARGIN_SECONDS);
+      expect(tombstoneTtlSeconds('30')).toBe(30 + TOMBSTONE_MARGIN_SECONDS);
+      expect(tombstoneTtlSeconds(45)).toBe(45 + TOMBSTONE_MARGIN_SECONDS);
+      // A longer token means a longer tombstone, never a shorter one.
+      expect(tombstoneTtlSeconds('1h')).toBeGreaterThan(
+        tombstoneTtlSeconds('15m'),
+      );
+      // AND AN UNRECOGNISED VALUE FAILS LONG, NOT SHORT. Guessing short would
+      // reopen the window; guessing long costs one small key for a day.
+      for (const bad of ['', 'soon', undefined, null, 0, -5, '0m', {}]) {
+        expect(tombstoneTtlSeconds(bad)).toBe(TOMBSTONE_FALLBACK_SECONDS);
+      }
+      expect(TOMBSTONE_FALLBACK_SECONDS).toBeGreaterThan(
+        tombstoneTtlSeconds('15m'),
+      );
+    });
+
+    it('evicts the account from the matching surface, which the block purge alone left behind', async () => {
+      // Measured against the shipped purge before this existed: after a clean
+      // block purge the deleted id was STILL in available_listeners and
+      // listeners_text_capable, and still had a live fcm_token. Those are
+      // exactly the keys that keep it eligible for pairing once the block is
+      // gone. ws-signaling clears them on a graceful disconnect (hub.go), so
+      // they survive an account deleted while its socket is anything but
+      // cleanly closed.
+      await redis.sadd(AVAILABLE_LISTENERS_KEY, DELETED, ALICE);
+      await redis.sadd(TEXT_CAPABLE_LISTENERS_KEY, DELETED, ALICE);
+      await redis.set(`${LISTENER_PREFIX}${DELETED}`, '{}');
+      await redis.set(`${USER_CALL_PREFIX}${DELETED}`, 'call-1');
+      await redis.set(`${FCM_TOKEN_PREFIX}${DELETED}`, 'a-push-token');
+      await block(ALICE, DELETED);
+
+      expect(await redis.sismember(AVAILABLE_LISTENERS_KEY, DELETED)).toBe(1);
+      expect(await redis.sismember(TEXT_CAPABLE_LISTENERS_KEY, DELETED)).toBe(1);
+
+      const result = await purgeDeletedAccountFromRedis(redis, DELETED, '15m');
+
+      expect(await redis.sismember(AVAILABLE_LISTENERS_KEY, DELETED)).toBe(0);
+      expect(await redis.sismember(TEXT_CAPABLE_LISTENERS_KEY, DELETED)).toBe(0);
+      expect(await redis.exists(`${LISTENER_PREFIX}${DELETED}`)).toBe(0);
+      expect(await redis.exists(`${USER_CALL_PREFIX}${DELETED}`)).toBe(0);
+      expect(await redis.exists(`${FCM_TOKEN_PREFIX}${DELETED}`)).toBe(0);
+      expect(result.wasAvailableListener).toBe(true);
+      expect(result.wasTextCapableListener).toBe(true);
+      expect(result.perUserKeysRemoved).toBe(3);
+
+      // ...and ALICE, who is a live account, is still available and still
+      // text-capable. An eviction that cleared the sets would pass the four
+      // assertions above.
+      expect(await redis.sismember(AVAILABLE_LISTENERS_KEY, ALICE)).toBe(1);
+      expect(await redis.sismember(TEXT_CAPABLE_LISTENERS_KEY, ALICE)).toBe(1);
+      // The blocks went too, after all of that.
+      expect(await members(ALICE)).toEqual([]);
+    });
+
+    it('LEAVES THE BLOCKS ALONE if it cannot take the account out of play first', async () => {
+      // THE SAFE FAILURE, and the one direction this must never get wrong. A
+      // block that outlives its account is a privacy defect; a block erased
+      // while the account can still be matched is a safety one. So if the
+      // tombstone or the eviction fails, the sweep does not run.
+      await block(DELETED, ALICE);
+      await block(ALICE, DELETED);
+
+      // A set where the eviction expects a string: DEL is fine, but SREM
+      // against available_listeners is not what breaks — so break the one that
+      // can. listener:{id} is DEL'd, and DEL never WRONGTYPEs; available_listeners
+      // is SREM'd, so making IT a string is what produces a real pipeline error.
+      await redis.del(AVAILABLE_LISTENERS_KEY);
+      await redis.set(AVAILABLE_LISTENERS_KEY, 'not-a-set');
+
+      await expect(
+        purgeDeletedAccountFromRedis(redis, DELETED, '15m'),
+      ).rejects.toThrow(/left in place on purpose/);
+
+      // BOTH HALVES STILL THERE. That is the point.
+      expect(await redis.exists(blockedUsersKey(DELETED))).toBe(1);
+      expect(await redis.sismember(blockedUsersKey(ALICE), DELETED)).toBe(1);
+    });
+
+    it('removes the pending share the tombstone cannot reach', async () => {
+      // A SHARE NEEDS NO CONNECTION TO STAY MATCHABLE. processQueue
+      // (matcher.go:115-198) checks only ExpiresAt and RetryCount, and
+      // findListener (matcher.go:234) checks connectivity for the LISTENER
+      // only — never for the sharer. So a share belonging to an account deleted
+      // seconds ago is still popped and offered to listeners for the rest of
+      // its life, and the listener who blocked that account no longer has the
+      // block that would have skipped it. Refusing admission cannot help: there
+      // is no connection to refuse.
+      const mine = 'share-of-the-deleted';
+      const theirs = 'share-of-a-stranger';
+      await redis.set(
+        `${SHARE_PREFIX}${mine}`,
+        JSON.stringify({
+          id: mine,
+          sharerId: DELETED,
+          expiresAt: new Date(Date.now() + 300_000).toISOString(),
+        }),
+      );
+      await redis.sadd(`${SHARE_DECLINED_PREFIX}${mine}`, CAROL);
+      await redis.zadd(SHARE_QUEUE_KEY, 1, mine);
+      await redis.set(
+        `${SHARE_PREFIX}${theirs}`,
+        JSON.stringify({ id: theirs, sharerId: CAROL }),
+      );
+      await redis.zadd(SHARE_QUEUE_KEY, 2, theirs);
+      await block(ALICE, DELETED);
+
+      expect(await redis.zscore(SHARE_QUEUE_KEY, mine)).toBe('1');
+
+      const result = await purgeDeletedAccountFromRedis(redis, DELETED, '15m');
+
+      expect(await redis.exists(`${SHARE_PREFIX}${mine}`)).toBe(0);
+      expect(await redis.exists(`${SHARE_DECLINED_PREFIX}${mine}`)).toBe(0);
+      // AND OUT OF THE QUEUE. A queue entry whose share: key is gone is a share
+      // the matcher pops, fails to load, and logs about forever.
+      expect(await redis.zscore(SHARE_QUEUE_KEY, mine)).toBeNull();
+      expect(result.pendingSharesRemoved).toBe(1);
+
+      // ...and the stranger's share is untouched, so this is not a flush.
+      expect(await redis.exists(`${SHARE_PREFIX}${theirs}`)).toBe(1);
+      expect(await redis.zscore(SHARE_QUEUE_KEY, theirs)).toBe('2');
+      expect(result.sharesScanned).toBe(2);
+    });
+
+    it('LEAVES THE BLOCKS ALONE when a pending share cannot be read', async () => {
+      // An unparseable share cannot be attributed, so it might be this
+      // account's and might still be matchable. Same safe failure.
+      await block(ALICE, DELETED);
+      await redis.set(`${SHARE_PREFIX}corrupt`, 'not json at all');
+
+      await expect(
+        purgeDeletedAccountFromRedis(redis, DELETED, '15m'),
+      ).rejects.toThrow(/left in place on purpose/);
+
+      expect(await redis.sismember(blockedUsersKey(ALICE), DELETED)).toBe(1);
+    });
+
+    it('refuses an id that is not a uuid before writing any tombstone', async () => {
+      await expect(
+        purgeDeletedAccountFromRedis(redis, '../../etc', '15m'),
+      ).rejects.toThrow('not a uuid');
+      expect(await redis.dbsize()).toBe(0);
     });
   });
 
@@ -407,6 +747,151 @@ describe('a deleted account leaves nothing in the Redis block key space', () => 
       expect(await redis.exists(blockedUsersKey(BOB))).toBe(0);
       // and the stranger's block is untouched
       expect(await members(CAROL)).toEqual([DAVE]);
+    });
+
+    it('takes the account off the matching surface in the same deletion', async () => {
+      // The whole-request version of the ordering argument: whatever made this
+      // account matchable is gone by the time its blocks are, so the erased
+      // block has nothing left to protect anyone from.
+      await redis.sadd(AVAILABLE_LISTENERS_KEY, DELETED);
+      await redis.sadd(TEXT_CAPABLE_LISTENERS_KEY, DELETED);
+      await block(ALICE, DELETED);
+
+      expect(await redis.sismember(AVAILABLE_LISTENERS_KEY, DELETED)).toBe(1);
+      expect(await redis.exists(deletedAccountKey(DELETED))).toBe(0);
+
+      const serviceClient = await connectTestRedis();
+      const { svc, close } = await buildService(serviceClient);
+      try {
+        await expect(svc.deleteAccount(DELETED)).resolves.toEqual({
+          deleted: true,
+        });
+      } finally {
+        await close();
+      }
+
+      expect(await redis.sismember(AVAILABLE_LISTENERS_KEY, DELETED)).toBe(0);
+      expect(await redis.sismember(TEXT_CAPABLE_LISTENERS_KEY, DELETED)).toBe(0);
+      // and the signalling service will refuse its remaining token
+      expect(await redis.exists(deletedAccountKey(DELETED))).toBe(1);
+      expect(await redis.ttl(deletedAccountKey(DELETED))).toBeGreaterThan(0);
+      expect(await members(ALICE)).toEqual([]);
+    });
+  });
+
+  // ------------------------------------------------------------------
+  // Where the production client actually points.
+  // ------------------------------------------------------------------
+  describe('the RedisModule factory', () => {
+    /**
+     * THE BRANCH NOTHING USED TO TEST, AND IT WAS BROKEN.
+     * configuration.ts gave redis.url the non-empty default
+     * 'redis://localhost:6379', so redis.module.ts's `url ? ... : host/port`
+     * ternary always took the URL branch and the host/port branch was dead
+     * code. Both compose files give the rest-api container REDIS_HOST=redis +
+     * REDIS_PORT=6379 and no REDIS_URL, and neither service block has an
+     * env_file — so the client dialled localhost:6379 inside the container,
+     * where nothing listens, and the block purge was a no-op in every shipped
+     * deployment. Measured: with REDIS_HOST=127.0.0.1 REDIS_PORT=6380 and a
+     * reachable Redis on 6380 holding both halves of a block, the client
+     * reported host=localhost port=6379 and the purge returned a CLEAN SUCCESS
+     * having removed nothing.
+     *
+     * No spec exercised this factory's URL resolution at all: the specs either
+     * override REDIS_CLIENT or assert nothing about where it points.
+     */
+    async function clientFor(
+      env: Record<string, string | undefined>,
+    ): Promise<{ host?: string; port?: number; close: () => Promise<void> }> {
+      const saved = { ...process.env };
+      Object.assign(process.env, env);
+      for (const [k, v] of Object.entries(env)) {
+        if (v === undefined) delete process.env[k];
+      }
+      try {
+        const built = await Test.createTestingModule({
+          imports: [
+            ConfigModule.forRoot({
+              isGlobal: true,
+              load: [configuration],
+              ignoreEnvFile: true,
+            }),
+            RedisModule,
+          ],
+        }).compile();
+        const client = built.get<Redis>(REDIS_CLIENT);
+        const opts = client.options as { host?: string; port?: number };
+        return {
+          host: opts.host,
+          port: opts.port,
+          close: async () => {
+            await built.close();
+            client.disconnect();
+          },
+        };
+      } finally {
+        process.env = saved;
+      }
+    }
+
+    it('honours REDIS_HOST/REDIS_PORT when REDIS_URL is unset, as both compose files configure it', async () => {
+      const c = await clientFor({
+        NODE_ENV: 'development',
+        REDIS_URL: undefined,
+        REDIS_HOST: 'redis',
+        REDIS_PORT: '6399',
+      });
+      try {
+        expect({ host: c.host, port: c.port }).toEqual({
+          host: 'redis',
+          port: 6399,
+        });
+      } finally {
+        await c.close();
+      }
+    });
+
+    it('prefers REDIS_URL when it is set', async () => {
+      const c = await clientFor({
+        NODE_ENV: 'development',
+        REDIS_URL: 'redis://redis-from-url:6390',
+        REDIS_HOST: 'ignored-host',
+        REDIS_PORT: '6399',
+      });
+      try {
+        expect({ host: c.host, port: c.port }).toEqual({
+          host: 'redis-from-url',
+          port: 6390,
+        });
+      } finally {
+        await c.close();
+      }
+    });
+
+    it('refuses to build a client under NODE_ENV=test without REDIS_TEST_URL', async () => {
+      // So the next spec that builds UsersModule cannot inherit the hazard that
+      // users.service.spec.ts had: a real client, pointed at a real server, run
+      // by `npm test`.
+      const saved = { ...process.env };
+      process.env.NODE_ENV = 'test';
+      delete process.env.REDIS_TEST_URL;
+      process.env.REDIS_URL = 'redis://a-real-looking-server:6379';
+      try {
+        await expect(
+          Test.createTestingModule({
+            imports: [
+              ConfigModule.forRoot({
+                isGlobal: true,
+                load: [configuration],
+                ignoreEnvFile: true,
+              }),
+              RedisModule,
+            ],
+          }).compile(),
+        ).rejects.toThrow(/REDIS_TEST_URL/);
+      } finally {
+        process.env = saved;
+      }
     });
   });
 

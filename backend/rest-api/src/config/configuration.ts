@@ -23,7 +23,21 @@ export default () => ({
   redis: {
     host: process.env.REDIS_HOST || 'localhost',
     port: parseInt(process.env.REDIS_PORT ?? '6379', 10),
-    url: process.env.REDIS_URL || 'redis://localhost:6379',
+    // NO DEFAULT, deliberately. This used to be
+    // `process.env.REDIS_URL || 'redis://localhost:6379'`, which made the
+    // host/port branch in modules/redis/redis.module.ts dead code: the URL was
+    // never falsy, so it was always taken. Both compose files give the rest-api
+    // container REDIS_HOST=redis + REDIS_PORT=6379 and no REDIS_URL
+    // (docker-compose.yml:198-199, docker-compose.prod.yml:83-84), and neither
+    // service block has an env_file, so .env.example's REDIS_URL never reaches
+    // it either. The client therefore dialled localhost:6379 inside the
+    // container, where nothing listens, and account deletion's block purge was a
+    // no-op in every shipped deployment. Measured, before this line changed:
+    // with REDIS_HOST=127.0.0.1 REDIS_PORT=6380 and a reachable Redis on 6380
+    // holding both halves of a block, the client reported host=localhost
+    // port=6379 and the purge returned a clean success having removed nothing.
+    // redis.module.ts is the only reader of any of these three.
+    url: process.env.REDIS_URL,
   },
 
   // JWT

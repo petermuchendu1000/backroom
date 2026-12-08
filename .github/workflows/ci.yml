@@ -72,7 +72,16 @@ jobs:
       # would have let 60 tests disappear without turning CI red. Raise it in the
       # same commit that adds tests.
       #
-      # 115 = the count on this commit, measured by this same awk line.
+      # 121 = the count on this commit, measured by this same awk line
+      # (`go test ./... -race -count=1 -v`: 121 RUN / 121 PASS / 0 FAIL, exit 0).
+      # It was 115 before the deleted-account admission guard; the +6 are
+      # internal/handlers/websocket_test.go's TestHandle_RejectsDeletedAccount
+      # (one parent plus three subtests), TestHandle_TombstoneCheckFailsClosed
+      # and TestNewWebSocketHandler_RequiresTombstoneStore. Each was measured RED
+      # first: with the `if deleted` branch disabled the first reported "admitted
+      # a DELETED account: got 500, want 401", and with the tombstone lookup
+      # failing open the second reported "a failed tombstone lookup admitted the
+      # client: got 500, want 401".
       #
       # pipefail is required: without it `tee` returns 0 and a genuine test failure
       # is swallowed.
@@ -84,7 +93,7 @@ jobs:
           executed=$(awk '/--- (PASS|FAIL):/ {n++} END {print n+0}' "$log")
           skipped=$(awk '/--- SKIP:/ {n++} END {print n+0}' "$log")
           echo "Go: $executed test(s)/subtest(s) executed, $skipped skipped"
-          test "$executed" -ge 115
+          test "$executed" -ge 121
           test "$skipped" -eq 0
 
   # Redis is where blocked_users:* and report:* live, and they are the only keys
@@ -254,9 +263,12 @@ jobs:
       POSTGRES_USER: ongero
       POSTGRES_PASSWORD: ci_only_not_a_secret
       POSTGRES_DB: postgres
-      # Database 9, matching the spec's own default, so the FLUSHDB it runs
-      # between tests cannot reach anything else even on this throwaway service.
-      REDIS_TEST_URL: redis://127.0.0.1:6380/9
+      # REDIS_TEST_URL IS DELIBERATELY NOT SET. The spec derives its database from
+      # JEST_WORKER_ID (8 + the id, so 9, 10, 11...) precisely so parallel workers
+      # cannot FLUSHDB each other mid-run, and an explicit URL OVERRIDES that and
+      # pins every worker back onto one database. The service below already answers
+      # on the host and port the spec defaults to, so setting nothing is what makes
+      # the per-worker split work here.
     steps:
       - uses: actions/checkout@v4
 
@@ -298,11 +310,30 @@ jobs:
       # passing one, so jest exiting 1 on "No tests found" is the behaviour we want.
       # Same guard as the Go and Android jobs, for the same reason: `npm test` exits 0
       # for a spec file that has quietly stopped collecting tests, so BUILD SUCCESSFUL
-      # does not prove the suite ran. 399 across 21 suites on this commit, measured by
+      # does not prove the suite ran. 414 across 21 suites on this commit, measured by
       # this same awk line against a unix-socket PostgreSQL 15.20 after the
       # integration pass. Raise it in the same commit that adds tests -- it sat at 127
       # while the suite grew to 225, which would have let 98 tests disappear without
       # turning CI red.
+      #
+      # NOW 414 across 21 suites, measured by this same awk line on this commit
+      # (`npm test`: "Test Suites: 21 passed, 21 total / Tests: 414 passed, 414
+      # total", exit 0, no open-handle warning). The +15 over 399 are all in
+      # users.block-cleanup.spec.ts, which went from 12 to 27:
+      #   the deletion tombstone the signalling service reads at admission, and
+      #   its TTL coming from the same config value that sets the token's;
+      #   eviction from available_listeners / listeners_text_capable /
+      #   listener: / user_call: / fcm_token:, which the block sweep alone left
+      #   behind; that a failure to evict LEAVES THE BLOCKS STANDING rather than
+      #   erasing a block the account can still be matched around; an own set
+      #   re-created mid-sweep; an upper-cased uuid; the matcher still asking
+      #   IsUserBlocked in both directions; every mirrored prefix against its Go
+      #   constant; the pending share, which stays matchable with no connection
+      #   at all and which the tombstone therefore cannot reach; and the
+      #   RedisModule factory's URL resolution, which no spec exercised while it
+      #   pointed every shipped deployment at localhost:6379.
+      # Each was measured RED against a deliberate mutant and the mutant reverted
+      # byte-identically; the reds are quoted in the spec's own comments.
       #
       # 377 = 363 + the 14 the INTEGRATION pass added, every one measured RED against a
       # deliberately broken implementation before it was counted here (the reds are in
@@ -367,7 +398,7 @@ jobs:
           npm test 2>&1 | tee "$log"
           total=$(awk '/^Tests:/ {for (i = 1; i <= NF; i++) if ($i == "total") print $(i-1)}' "$log" | tail -1)
           echo "Jest: ${total:-0} test(s) total"
-          test "${total:-0}" -ge 399
+          test "${total:-0}" -ge 414
 
   android:
     name: app (Android unit tests)

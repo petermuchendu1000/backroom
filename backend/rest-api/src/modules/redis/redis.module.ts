@@ -67,13 +67,44 @@ export const REDIS_OPTIONS: RedisOptions = {
       useFactory: (config: ConfigService): Redis => {
         const logger = new Logger('RedisClient');
         const url = config.get<string>('redis.url');
-        const client = url
-          ? new Redis(url, REDIS_OPTIONS)
-          : new Redis({
-              ...REDIS_OPTIONS,
-              host: config.get<string>('redis.host') ?? 'localhost',
-              port: config.get<number>('redis.port') ?? 6379,
-            });
+
+        // UNDER TEST, REFUSE TO BUILD A CLIENT THAT COULD REACH A REAL SERVER.
+        //
+        // This is not belt-and-braces; it is a measured bug. users.service.spec
+        // .ts builds the real UsersModule, so its deleteAccount tests ran the
+        // real purge — SCAN blocked_users:* plus SREM — against whatever
+        // REDIS_URL named, which with no env set is a developer's or a CI
+        // runner's own Redis on localhost:6379. Measured: a planted block list
+        // on 6379 db0 lost its member to `npx jest
+        // src/modules/users/users.service.spec.ts`, 27/27 green, no ALARM line,
+        // nothing in the output mentioning Redis at all. A suite that silently
+        // deletes block records is exactly the shape of thing this task is
+        // about, so the factory now fails loudly instead.
+        //
+        // A spec that genuinely wants Redis sets REDIS_TEST_URL (a throwaway
+        // server, its own db) or overrides REDIS_CLIENT outright.
+        if (config.get<string>('nodeEnv') === 'test') {
+          if (!process.env.REDIS_TEST_URL) {
+            throw new Error(
+              'RedisModule refused to build a client under NODE_ENV=test. A ' +
+                'spec that builds this module would otherwise run DEL and SREM ' +
+                'against the configured Redis and destroy real block data. ' +
+                'Either override the REDIS_CLIENT provider in the spec, or set ' +
+                'REDIS_TEST_URL to a throwaway server.',
+            );
+          }
+        }
+
+        const client =
+          config.get<string>('nodeEnv') === 'test'
+            ? new Redis(process.env.REDIS_TEST_URL as string, REDIS_OPTIONS)
+            : url
+              ? new Redis(url, REDIS_OPTIONS)
+              : new Redis({
+                  ...REDIS_OPTIONS,
+                  host: config.get<string>('redis.host') ?? 'localhost',
+                  port: config.get<number>('redis.port') ?? 6379,
+                });
 
         // ioredis prints "[ioredis] Unhandled error event" straight to the
         // console when nothing listens, which buries the one message an

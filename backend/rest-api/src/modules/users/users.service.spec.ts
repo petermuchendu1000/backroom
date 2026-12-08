@@ -23,8 +23,55 @@ import { User } from '../../database/entities/user.entity';
 import { AuthService } from '../auth/auth.service';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { JwtStrategy } from '../auth/strategies/jwt.strategy';
+import { REDIS_CLIENT } from '../redis/redis.module';
 import { UsersModule } from './users.module';
 import { UsersService } from './users.service';
+
+/**
+ * THIS SPEC MUST NOT BE ABLE TO REACH A REAL REDIS.
+ *
+ * It builds the real UsersModule, which now imports RedisModule, so its
+ * deleteAccount tests run the real purge: SET of a tombstone, a pipelined
+ * eviction, then SCAN blocked_users:* and SREM across the whole keyspace of
+ * whatever the configuration names. With no env set that is localhost:6379 —
+ * a developer's own Redis, or a CI runner's.
+ *
+ * Measured, before this stub existed: a block list planted on 6379 db0 holding
+ * ALICE lost that member to `npx jest
+ * src/modules/users/users.service.spec.ts`, 27/27 green, no ALARM line, nothing
+ * in the output mentioning Redis. A suite that silently deletes block records is
+ * precisely the failure this module was written to prevent.
+ *
+ * So the client is a stub that REJECTS every command. That also keeps these
+ * tests honest about what they are: they assert deleteAccount's response and its
+ * ALARM, i.e. the fallback. Every statement about block cleanup itself is in
+ * users.block-cleanup.spec.ts, against a real throwaway server.
+ */
+function unreachableRedis(): any {
+  const refuse = () =>
+    Promise.reject(
+      new Error('users.service.spec.ts does not talk to Redis (stub client)'),
+    );
+  return {
+    set: refuse,
+    del: refuse,
+    scan: refuse,
+    srem: refuse,
+    exists: refuse,
+    pipeline: () => ({
+      srem() {
+        return this;
+      },
+      del() {
+        return this;
+      },
+      exec: refuse,
+    }),
+    disconnect: () => undefined,
+    quit: refuse,
+    status: 'end',
+  };
+}
 
 /**
  * These tests go through UsersModule ON PURPOSE. They never list
@@ -99,7 +146,11 @@ describe('users module (Delete Account + last seen)', () => {
       ],
     })
       .overrideProvider(getRepositoryToken(User))
-      .useValue(repo);
+      .useValue(repo)
+      // See unreachableRedis() above. Without this the suite SCANs and SREMs a
+      // real server's keyspace.
+      .overrideProvider(REDIS_CLIENT)
+      .useValue(unreachableRedis());
 
     if (opts.bypassGuard) {
       const id = opts.bypassGuard;

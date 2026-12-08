@@ -7,7 +7,7 @@ import * as path from 'path';
 import { Repository } from 'typeorm';
 
 import { User } from '../../database/entities/user.entity';
-import { purgeBlocksForDeletedAccount } from '../redis/blocked-users.purge';
+import { purgeDeletedAccountFromRedis } from '../redis/deleted-account.purge';
 import { REDIS_CLIENT } from '../redis/redis.module';
 
 /**
@@ -84,8 +84,17 @@ export class UsersService {
    * reaches none of them, and before this they outlived the account in both
    * directions: the deleted account's own list, and the deleted id sitting
    * inside other people's lists. Each surviving pair was a durable record that
-   * one anonymous account refused contact with another, outliving both. The
-   * privacy page promises deletion; this is where that promise is kept.
+   * one anonymous account refused contact with another, outliving both.
+   *
+   * WHAT IS AND IS NOT CLEARED. purgeBlocks takes the account off the matching
+   * surface, then removes both halves of the block record; it does NOT remove
+   * report:{id}, which holds ReporterID, ReportedID and a BlockedUser flag with
+   * no expiry and is retained on purpose as moderation evidence
+   * (ws-signaling client.go:300-306, hub.go:1124, owner decision D7). So a
+   * record naming this account does survive it, by that decision. This is a
+   * known exception, deliberately named here rather than left for someone to
+   * discover: the broad claim that deletion removes every server-side record of
+   * who refused contact with whom is NOT true while report: stands.
    *
    * TWO SEPARATE try/catch BLOCKS, not one. They are independent cleanups of
    * independent stores, and sharing a catch would mean a failed media unlink
@@ -188,23 +197,38 @@ export class UsersService {
   }
 
   /**
-   * Remove the deleted account from the block key space, both directions.
+   * Remove the deleted account from Redis: tombstone, then the matching
+   * surface, then the blocks — in that order, which is the part that matters.
    *
-   * The work itself, the SCAN-versus-reverse-index decision and the argument
-   * for why removing a deleted id cannot put anyone back in contact are all in
-   * modules/redis/blocked-users.purge.ts, which is also what the real-Redis
-   * spec runs — THOSE bytes, not a retyped copy.
+   * The ordering argument, the measurements behind it and the
+   * SCAN-versus-reverse-index decision are all in
+   * modules/redis/deleted-account.purge.ts and blocked-users.purge.ts, which is
+   * also what the real-Redis spec runs — THOSE bytes, not a retyped copy.
+   *
+   * The tombstone's lifetime comes from the SAME config value that sets the
+   * token's (jwt.expiresIn), so raising JWT_EXPIRES_IN cannot leave a window
+   * the tombstone has stopped covering.
    */
   private async purgeBlocks(userId: string): Promise<void> {
-    const result = await purgeBlocksForDeletedAccount(this.redis, userId);
+    const result = await purgeDeletedAccountFromRedis(
+      this.redis,
+      userId,
+      this.config.get('jwt.expiresIn'),
+    );
     // Counts only, never a blocker's id: the whole point of this cleanup is
     // that who-blocked-whom should not survive the account, and it should not
     // survive into the log either.
     this.logger.log(
-      `purged blocks for a removed account: own set ` +
-        `${result.ownSetRemoved ? 'removed' : 'absent'}, removed from ` +
-        `${result.removedFromOtherSets} other list(s) in ${result.scanSteps} ` +
-        `scan step(s)`,
+      `purged a removed account from Redis: tombstoned for ` +
+        `${result.tombstoneTtlSeconds}s, evicted from the matching surface ` +
+        `(available=${result.wasAvailableListener}, ` +
+        `textCapable=${result.wasTextCapableListener}, ` +
+        `${result.perUserKeysRemoved} per-user key(s), ` +
+        `${result.pendingSharesRemoved} of ${result.sharesScanned} pending ` +
+        `share(s)), own block set ` +
+        `${result.blocks.ownSetRemoved ? 'removed' : 'absent'}, removed from ` +
+        `${result.blocks.removedFromOtherSets} other list(s) in ` +
+        `${result.blocks.scanSteps} scan step(s)`,
     );
   }
 

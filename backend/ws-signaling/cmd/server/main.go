@@ -61,7 +61,9 @@ func main() {
 	mux.HandleFunc("/health", handlers.HealthHandler)
 
 	// WebSocket endpoint
-	wsHandler := handlers.NewWebSocketHandler(h, jwtValidator)
+	// rdb is also the deletion-tombstone store: a token whose account has been
+	// deleted must not be admitted (handlers/websocket.go).
+	wsHandler := handlers.NewWebSocketHandler(h, jwtValidator, rdb)
 	mux.HandleFunc("/ws", wsHandler.Handle)
 
 	// Create server

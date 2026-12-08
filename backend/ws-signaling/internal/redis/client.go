@@ -19,6 +19,7 @@ const (
 	KeyPrefixReport         = "report:"                // report:{id} -> Report JSON
 	KeyPrefixBlockedUsers   = "blocked_users:"         // blocked_users:{userId} -> Set of blocked user IDs
 	KeyPrefixFcmToken       = "fcm_token:"             // fcm_token:{userId} -> FCM token string
+	KeyPrefixDeletedAccount = "deleted_account:"       // deleted_account:{userId} -> "1" while a deleted account's last token can still be presented
 	KeyShareQueue           = "share_queue"            // Sorted set of pending shares
 	KeyAvailableListeners   = "available_listeners"    // Set of available listener IDs
 	KeyTextCapableListeners = "listeners_text_capable" // Set of listener IDs whose build can hold a text call
@@ -305,6 +306,29 @@ func (c *Client) StoreReport(ctx context.Context, report models.Report) error {
 		return err
 	}
 	return c.Set(ctx, KeyPrefixReport+report.ID, data, 0).Err()
+}
+
+// IsAccountDeleted reports whether this user id belongs to an account that the
+// REST API has deleted.
+//
+// WHY THIS EXISTS. This service admits a client on the strength of its JWT alone
+// (handlers/websocket.go) and never consults Postgres, so for the remaining life
+// of an already-issued access token — JWT_EXPIRES_IN, 15 minutes by default — a
+// deleted account can still reconnect, enter the listener pool and be matched.
+// That mattered little while a deleted account's blocks sat in Redis forever;
+// now that account deletion REMOVES them, it matters a great deal: the block
+// that would have skipped the pairing has just been deleted, so the deleted
+// account could be put in front of the very person who blocked it. Deletion
+// therefore writes a short-lived tombstone (rest-api
+// modules/redis/deleted-account.purge.ts) and admission refuses anyone who has
+// one.
+//
+// The key carries a TTL just longer than an access token can live, because after
+// that the token cannot be presented anyway and a permanent key would be its own
+// durable record of who once existed.
+func (c *Client) IsAccountDeleted(ctx context.Context, userID string) (bool, error) {
+	n, err := c.Exists(ctx, KeyPrefixDeletedAccount+userID).Result()
+	return n > 0, err
 }
 
 // BlockUser adds a user to the blocker's blocked list.

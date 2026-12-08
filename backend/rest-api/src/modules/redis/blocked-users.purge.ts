@@ -102,16 +102,28 @@ export interface BlockPurgeResult {
  */
 export async function purgeBlocksForDeletedAccount(
   redis: Redis,
-  userId: string,
+  rawUserId: string,
 ): Promise<BlockPurgeResult> {
-  if (!UUID_RE.test(userId)) {
+  if (!UUID_RE.test(rawUserId)) {
     throw new Error('refusing to purge blocks for an id that is not a uuid');
   }
 
+  // LOWERCASED, because UUID_RE is case-insensitive but Redis keys and set
+  // members are not. Postgres `uuid` comparison IS case-insensitive and renders
+  // lowercase, so the account's real keys are lowercase; an id that reached here
+  // upper-cased would compose a key that does not exist, clean nothing, and
+  // return without error — which deleteAccount would log as a successful purge.
+  // Measured before this line existed: purge(DELETED.toUpperCase()) returned
+  // {ownSetRemoved:false, removedFromOtherSets:0} with both halves still in
+  // place and no throw.
+  const userId = rawUserId.toLowerCase();
+
   const ownKey = blockedUsersKey(userId);
 
-  // (a) Everyone they blocked.
-  const ownSetRemoved = (await redis.del(ownKey)) > 0;
+  // (a) Everyone they blocked. Deleted up front so the window in which the key
+  // still exists is as short as possible, and AGAIN after the sweep — see the
+  // note at the second del() below.
+  const ownDeletedEarly = (await redis.del(ownKey)) > 0;
 
   // (b) Them, inside everyone else's list.
   let cursor = '0';
@@ -133,8 +145,10 @@ export async function purgeBlocksForDeletedAccount(
     scanSteps += 1;
     keysScanned += keys.length;
 
-    // ownKey is already gone; skipping it keeps the counts honest rather than
-    // relying on DEL having won a race with the scan.
+    // ownKey is excluded from the SREM batch because SREM-ing userId from
+    // blocked_users:{userId} is meaningless — that set holds the ids this
+    // account blocked, never its own — and counting its reply would inflate
+    // removedFromOtherSets. It is removed by del(), not by this batch.
     const others = keys.filter((key) => key !== ownKey);
     if (others.length === 0) {
       continue;
@@ -162,6 +176,26 @@ export async function purgeBlocksForDeletedAccount(
       }
     }
   } while (cursor !== '0');
+
+  // (a) AGAIN, after the cursor closes.
+  //
+  // The sweep takes many round trips, and the earlier del() only covers the
+  // instant before it. An own set re-created at ANY point during the sweep was
+  // previously seen by the scan, filtered out of the SREM batch as ownKey, and
+  // LEFT — and the result still said ownSetRemoved, so deleteAccount logged a
+  // successful purge over a block list that was sitting in the database.
+  // Measured before this second del(): with 4,000 filler keys (8 scan steps)
+  // and the own set re-added 3ms in, the purge returned
+  // {"ownSetRemoved":true,...} and blocked_users:{deleted} still held its
+  // member. The filter was preserving the very key it was there to help remove.
+  //
+  // This closes the window to "after the last command of the purge", which no
+  // amount of ordering inside this function can shrink further. What stops a
+  // write landing there at all is the deletion tombstone the caller writes
+  // BEFORE this runs: the deleted account cannot reconnect, so it cannot issue a
+  // block. See deleted-account.purge.ts.
+  const ownDeletedLate = (await redis.del(ownKey)) > 0;
+  const ownSetRemoved = ownDeletedEarly || ownDeletedLate;
 
   if (firstFailure) {
     // Partial cleanup is worse than a clean failure being reported, because the
