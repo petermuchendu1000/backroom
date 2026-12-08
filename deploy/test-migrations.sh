@@ -1303,6 +1303,76 @@ else
 fi
 dropdb_ "$db"
 
+head_ "12. One phone is one account"
+
+# users.device_id is the WHOLE credential: POST /auth/anonymous accepts it alone and
+# returns a bearer token for the matching row. 001_init.sql indexed it but did not
+# make it unique, so two concurrent first-launches could create two accounts for one
+# phone and the install then signed into an arbitrary one of them — half a person's
+# history unreachable from their own device, silently. 010 makes it unique.
+db=$(newdb)
+run_migrate "$db" "$REAL_MIGRATIONS"
+check "baseline run succeeds" "0" "$RC"
+
+check "the device_id index is UNIQUE, not merely an index" "1" \
+  "$(psql -d "$db" -tAc "SELECT count(*) FROM pg_indexes WHERE tablename='users' AND indexname='idx_users_device_id' AND indexdef LIKE 'CREATE UNIQUE INDEX%'")"
+
+sql_ok "one phone can claim an account" "$db" \
+  "INSERT INTO users (id, device_id) VALUES ('d1111111-1111-4111-8111-111111111111','phone-A')"
+
+# The assertion that matters. In an `if`, not bare: this file is set -eu (:17) and a
+# bare failing command would kill the script and take the trailer with it.
+set +e
+DUP_OUT=$(psql -v ON_ERROR_STOP=1 -q -d "$db" \
+            -c "INSERT INTO users (id, device_id) VALUES ('d2222222-2222-4222-8222-222222222222','phone-A')" 2>&1)
+DUP_RC=$?
+set -e
+if [ "$DUP_RC" -ne 0 ]; then ok "a second account cannot claim the same phone"
+else no "TWO accounts now share one device_id; the install will sign into an arbitrary one"; fi
+contains "and it is refused by the unique index by name" "idx_users_device_id" "$DUP_OUT"
+
+# device_id is nullable and a NULL is not an identity. PostgreSQL treats NULLs as
+# distinct, and the index is partial anyway — but the nil-UUID tombstone from 005 has
+# no device_id, so a constraint that caught NULLs would make the schema unusable.
+sql_ok "accounts with no device id are not constrained against each other" "$db" \
+  "INSERT INTO users (id) VALUES ('d3333333-3333-4333-8333-333333333333'), ('d4444444-4444-4444-8444-444444444444')"
+
+check "the tombstone is still there, unaffected" "1" \
+  "$(psql -d "$db" -tAc "SELECT count(*) FROM users WHERE id='00000000-0000-0000-0000-000000000000'")"
+
+# THE MIGRATION MUST REFUSE RATHER THAN MERGE. A deployed database may already hold
+# two accounts sharing a phone, and deciding whose conversations and whose
+# subscription survive is a product judgement, not something a migration does
+# silently. So 010 raises first, naming the count and the ids.
+db2=$(newdb)
+MIG_TMP="$WORK/pre010"
+rm -rf "$MIG_TMP"; mkdir -p "$MIG_TMP"
+for _m in "$REAL_MIGRATIONS"/[0-9][0-9][0-9]_*.sql; do
+  case ${_m##*/} in 010_*) : ;; *) cp "$_m" "$MIG_TMP/" ;; esac
+done
+run_migrate "$db2" "$MIG_TMP"
+check "a database one migration behind builds" "0" "$RC"
+
+psql -v ON_ERROR_STOP=1 -q -d "$db2" >/dev/null 2>&1 <<SQL
+INSERT INTO users (id, device_id) VALUES
+  ('d5555555-5555-4555-8555-555555555555','shared-phone'),
+  ('d6666666-6666-4666-8666-666666666666','shared-phone');
+SQL
+dup_seed_rc=$?
+check "the duplicate fixture actually inserted" "0" "$dup_seed_rc"
+
+set +e
+PRE_OUT=$(psql -v ON_ERROR_STOP=1 -q -d "$db2" -f "$REAL_MIGRATIONS/010_device_id_unique.sql" 2>&1)
+PRE_RC=$?
+set -e
+if [ "$PRE_RC" -ne 0 ]; then ok "010 refuses a database that already has duplicates"
+else no "010 silently accepted a database with two accounts on one phone"; fi
+contains "saying how many, so an operator can judge the damage first" "shared by more" "$PRE_OUT"
+check "and it changed nothing: the old non-unique index is intact" "1" \
+  "$(psql -d "$db2" -tAc "SELECT count(*) FROM pg_indexes WHERE tablename='users' AND indexname='idx_users_device_id' AND indexdef NOT LIKE 'CREATE UNIQUE%'")"
+dropdb_ "$db2"
+dropdb_ "$db"
+
 # =====================================================================
 printf '\n\033[1m%d passed, %d failed\033[0m\n' "$pass" "$fail"
 [ "$fail" -eq 0 ] || exit 1
