@@ -933,8 +933,22 @@ check "reports.conversation_id is nulled, report_evidence's copy survives" "true
 # 'RETAINED:'. This asserts that the privacy page's retention table can actually be
 # GENERATED from the catalog rather than transcribed by hand — and that the one
 # table whose rows do not outlive delivery contributes nothing to it.
+#
+# THE EXPECTED LIST GREW BECAUSE THE SCOPE DID, NOT BECAUSE THIS WEAKENED. It was
+# the seven tables the retention document covered when only the chat feature was
+# enumerated. The owner was then asked whether to extend the enumeration to all
+# 19 tables and answered YES, and 009_retention_comments.sql classified the
+# remaining 130 columns, so the true set is now every table in the product schema
+# EXCEPT conversation_outbox — whose rows are destroyed on delivery and which the
+# next check still requires to contribute nothing.
+#
+# It stays an EQUALITY, not a subset test: that is what makes it able to fail. A
+# new table whose columns nobody classified is absent from this list and turns
+# this red, which is the whole mechanism D3 is relying on. schema_migrations is
+# absent because it is migrate.sh's own ledger of applied files and carries no
+# column comments — see NON_PRODUCT_TABLES in deploy/retention-table.py.
 check "every table that outlives message bodies contributes retained columns" \
-  "conversation_media,conversation_members,conversations,device_signing_keys,report_evidence,reports,users" \
+  "audit_logs,blocks,boundaries,calls,conversation_media,conversation_members,conversations,crisis_resources,device_signing_keys,feedbacks,listener_availability,payments,profiles,report_evidence,reports,shares,subscriptions,users" \
   "$(psql -d "$db" -tAc "SELECT string_agg(DISTINCT c.relname, ',' ORDER BY c.relname)
        FROM pg_class c
        JOIN pg_namespace n ON n.oid = c.relnamespace

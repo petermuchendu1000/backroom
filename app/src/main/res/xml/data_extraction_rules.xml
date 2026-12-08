@@ -1,19 +1,35 @@
 <?xml version="1.0" encoding="utf-8"?><!--
-   Sample data extraction rules file; uncomment and customize as necessary.
-   See https://developer.android.com/about/versions/12/backup-restore#xml-changes
-   for details.
+    What may leave this phone, on Android 12 (API 31) and above.
+    backup_rules.xml says the same for API 30 and below. BOTH are needed: each is
+    ignored by the versions the other covers, so fixing one alone fixes half the
+    installed base.
+
+    See backup_rules.xml for why. In short: deviceId is the ENTIRE credential —
+    POST /auth/anonymous takes it and nothing else — and it lives in the two
+    SharedPreferences files excluded below. This file shipped as the Android Studio
+    template with every rule commented out, so the default applied and the
+    credential was in the cloud backup.
+
+    DEVICE-TRANSFER IS EXCLUDED TOO, and that is a deliberate choice rather than
+    symmetry. A direct phone-to-phone transfer is initiated by the person and feels
+    like it should carry their account. But this account is not protected by
+    anything they know: it is protected by a string, and a transfer copies the
+    string onto a second device that can then authenticate as them indefinitely,
+    with no way for either device to notice or revoke the other. The product's own
+    model is one anonymous account per install. Someone moving phones signs in
+    fresh, which is the honest behaviour for an account with no credential to carry.
 -->
 <data-extraction-rules>
     <cloud-backup>
-        <!-- TODO: Use <include> and <exclude> to control what is backed up.
-        <include .../>
-        <exclude .../>
-        -->
+        <exclude domain="sharedpref" path="ongero_session.xml"/>
+        <exclude domain="sharedpref" path="ongero_prefs.xml"/>
+        <!-- D6's pending-keep transcript. Its accepted threat model was someone
+             holding the unlocked phone, not a cloud account. -->
+        <exclude domain="file" path="."/>
     </cloud-backup>
-    <!--
     <device-transfer>
-        <include .../>
-        <exclude .../>
+        <exclude domain="sharedpref" path="ongero_session.xml"/>
+        <exclude domain="sharedpref" path="ongero_prefs.xml"/>
+        <exclude domain="file" path="."/>
     </device-transfer>
-    -->
 </data-extraction-rules>

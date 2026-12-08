@@ -15,6 +15,11 @@ and accepted one obligation in exchange: every retained field is named here. An
 open category — "metadata", "usage data", "technical information" — is exactly
 what this document exists instead of.
 
+This page covers **every column of every table**, not a selection. It began as a
+statement about the chat feature; the owner agreed to extend it to the whole
+database, and `009_retention_comments.sql` classified the remaining 130 columns
+so that it could be.
+
 Two words do the work:
 
 - **RETAINED** — the row outlives the message bodies it describes. Deleting your
@@ -22,7 +27,8 @@ Two words do the work:
 - **EPHEMERAL** — destroyed when the recipient's device confirms it has the body.
   Not kept, not backed up, not readable by us afterwards.
 
-Three consequences are stated plainly rather than left to be inferred:
+Several consequences are stated plainly rather than left to be inferred. Each one
+was measured against a real database, not read off a column name:
 
 1. **A stable per-device signing key makes an anonymous account linkable across
    every conversation that device has had.** That is what makes a pasted
@@ -31,10 +37,38 @@ Three consequences are stated plainly rather than left to be inferred:
    create a record about another that neither can remove, for 90 days.
 3. **A message copied into evidence survives the deletion of the message.** The
    body is destroyed on delivery; the copy is not the same row.
+4. **Deleting your account does not erase every trace of it.** Call records,
+   feedback and reports survive; what is removed is the link saying which of them
+   was yours. A call row keeps its times and outcome, a feedback row keeps its
+   rating and up to 500 characters of free text, and a report keeps its reason
+   and up to 1000 characters written about you.
+5. **Two people who have deleted their accounts cannot be told apart in a call
+   record.** Both are replaced by the same single placeholder identifier.
+6. **If you pay, we hold your real phone number** for as long as the account
+   exists. It is the one field here that could be matched to your name, and it
+   is deleted when you delete your account.
+7. **Three tables are empty by construction.** `profiles`, `boundaries` and
+   `blocks` have no writer anywhere in this build — the settings they were drawn
+   up for are kept on your own phone, and blocking is held in a short-lived
+   cache. They are listed anyway, because an empty column a future version could
+   fill is exactly the open category D3 refuses to publish.
 
 
+## Contents
 
-## `conversations`
+- [The conversation itself](#the-conversation-itself) — `conversations`, `conversation_members`, `conversation_outbox`, `conversation_media`, `report_evidence`, `device_signing_keys`
+- [Your account](#your-account) — `users`, `profiles`
+- [Asking to be listened to, and the call](#asking-to-be-listened-to-and-the-call) — `shares`, `calls`, `feedbacks`, `boundaries`, `listener_availability`
+- [Blocking and reporting](#blocking-and-reporting) — `reports`, `blocks`
+- [Paying](#paying) — `payments`, `subscriptions`
+- [Logs, and the parts that are not about you](#logs-and-the-parts-that-are-not-about-you) — `audit_logs`, `crisis_resources`
+
+
+## The conversation itself
+
+The chat feature: the thread, who is in it, the messages still waiting to be delivered, the files, the evidence a report copies, and the per-device signing keys. This is where message bodies live, and it is the only place anything is EPHEMERAL.
+
+### `conversations`
 
 | Column | Type | Kept? | What it is |
 |---|---|---|---|
@@ -49,7 +83,7 @@ Three consequences are stated plainly rather than left to be inferred:
 | `last_sender_id` | `uuid` | RETAINED | who sent the last message, nulled if that account is deleted. Not the message, only who. There is deliberately no preview or body column here. |
 | `last_has_media` | `boolean` | RETAINED | whether the last message carried media. A boolean, not a reference. |
 
-## `conversation_members`
+### `conversation_members`
 
 | Column | Type | Kept? | What it is |
 |---|---|---|---|
@@ -62,7 +96,7 @@ Three consequences are stated plainly rather than left to be inferred:
 | `read_n` | `bigint` | RETAINED | how many of the peer's messages this person has read. Written only by an explicit thread-open, which makes it a record of reading and not of delivery. |
 | `last_active_at` | `timestamp with time zone` | RETAINED | when this person was last active in this conversation. Published only at day granularity and only when D4's reciprocal gate allows it. |
 
-## `conversation_outbox`
+### `conversation_outbox`
 
 | Column | Type | Kept? | What it is |
 |---|---|---|---|
@@ -75,7 +109,7 @@ Three consequences are stated plainly rather than left to be inferred:
 | `sender_key_id` | `uuid` | EPHEMERAL | the device key that signed this message. Travels to the recipient with the body; the device_signing_keys row it names IS retained. |
 | `signature` | `bytea` | EPHEMERAL | the sender's signature over this message. Deleted with the body; the recipient keeps their own copy, which is what makes a pasted transcript provable. |
 
-## `conversation_media`
+### `conversation_media`
 
 | Column | Type | Kept? | What it is |
 |---|---|---|---|
@@ -91,7 +125,7 @@ Three consequences are stated plainly rather than left to be inferred:
 | `unlink_attempts` | `integer` | RETAINED | how many times the sweep has tried and failed to unlink these bytes. Durable because the alarm is a question about the ROW, not about one process: the in-memory counter it replaces reset on every redeploy and never aggregated across instances, so a file failing once on each of three instances never reached the 3-attempt alarm. A counter, not a log: there is no attempt table and no error text. |
 | `unlink_last_error_at` | `timestamp with time zone` | RETAINED | when the most recent unlink attempt failed. One timestamp, overwritten each time, so a stuck row says how long it has been stuck without keeping a history of how it got there. NULL means no attempt has ever failed. |
 
-## `report_evidence`
+### `report_evidence`
 
 | Column | Type | Kept? | What it is |
 |---|---|---|---|
@@ -111,7 +145,7 @@ Three consequences are stated plainly rather than left to be inferred:
 | `deleted_at` | `timestamp with time zone` | RETAINED | when the copied bytes were unlinked. |
 | `source_media_id` | `uuid` | RETAINED | which conversation_media row these copied bytes came from. A BARE UUID WITH NO FOREIGN KEY, like conversation_id above and for the same reason: the original purges at 30 days and this copy at 90, so a SET NULL foreign key would erase the provenance on every row that reaches the age it exists to document, and a CASCADE would delete the evidence D7 says survives. NULL means the reporter supplied the file themselves, or there is no file. |
 
-## `device_signing_keys`
+### `device_signing_keys`
 
 | Column | Type | Kept? | What it is |
 |---|---|---|---|
@@ -122,14 +156,227 @@ Three consequences are stated plainly rather than left to be inferred:
 | `public_key` | `bytea` | RETAINED | the raw Ed25519 public key. UNIQUE, so it is a durable device identifier and therefore the linkability mechanism itself, not merely a key. |
 | `revoked_at` | `timestamp with time zone` | RETAINED | when the key stopped being accepted for new messages. The row stays so that messages it already signed remain verifiable. |
 
-## Retained columns in other tables
+## Your account
 
-These columns carry a RETAINED/EPHEMERAL comment but live in tables outside the per-table sections above. They are listed because the comment is a retention fact; the tables themselves are documented elsewhere.
+What exists because the app was opened on this phone. `users` is one row per install; `profiles` was drawn up for accounts with names and nothing in this build ever writes to it.
 
-| Table | Column | Type | Kept? | What it is |
-|---|---|---|---|---|
-| `reports` | `conversation_id` | `uuid` | RETAINED | the conversation a report is about, nulled when that conversation is swept. SET NULL and not CASCADE, so leaving does not destroy the case. |
-| `users` | `last_seen_enabled` | `boolean` | RETAINED | whether this user publishes last-seen. D4: it gates BOTH DIRECTIONS — a user whose flag is FALSE must not be shown anyone else's last_seen_at either. Turning yours off makes you blind too. Enforced query-side, in both directions. |
+### `users`
+
+| Column | Type | Kept? | What it is |
+|---|---|---|---|
+| `id` | `uuid` | RETAINED | the account's permanent identifier, made the first time the app runs and kept for the life of the account. The other person in a conversation is handed this value, so it is a lasting handle for you that somebody else holds, on their phone, where deleting your account cannot reach it. The row goes when you delete your account, but call and feedback rows keep a placeholder where it was. |
+| `created_at` | `timestamp with time zone` | RETAINED | when this account was made, which is the first time the app was opened on this phone. On a service people come to in distress, that dates your first approach. Deleted with the account. |
+| `updated_at` | `timestamp with time zone` | RETAINED | when this row last changed. Signing in changes the row, so in practice this is the last time the app was used. Deleted with the account. |
+| `anonymous` | `boolean` | RETAINED | whether this is an account with no name attached. Always true -- this build has no way to make any other kind -- so nothing ever sets it to false. Deleted with the account. |
+| `device_id` | `text` | RETAINED | a random code the app makes the first time it runs and then keeps. It is how we recognise your phone, and it is the only thing needed to open your account -- whoever holds the code is you, with no second check. It does not change when you restart or update the app, your phone's backup can carry it through a reinstall or onto a new handset, and every visit it is used for lands on this one row. Deleted with the account, and the app erases its copy at the same moment. |
+| `email` | `text` | RETAINED | an email address column that nothing in this build ever fills in. No screen asks for an email and no code path writes one, so it is empty for every account; it is here because the table was first drawn up for accounts with names. |
+| `locale` | `text` | RETAINED | the language the app asked for when the account was made. The Android app always sends "en" and never sends a change, so this says nothing about you. Deleted with the account. |
+| `role` | `user_role` | RETAINED | whether the account is for sharing, for listening, or for both. Nothing in this build reads or writes it, so every account sits at the default "both". Deleted with the account. |
+| `push_token` | `text` | RETAINED | a column for the token that would carry a notification to your phone, which nothing in this build fills in. The token actually used to reach you is held in a cache for thirty days instead, not here, so this column is empty for every account. |
+| `push_enabled` | `boolean` | RETAINED | a notifications on-or-off switch that nothing in this build reads or writes, so every account sits at the default "on". Deleted with the account. |
+| `subscription_tier` | `subscription_tier` | RETAINED | whether this account has a paid plan. A copy of what the subscriptions table already says, set when a payment is confirmed and set back when a plan runs out. Deleted with the account. |
+| `last_seen_at` | `timestamp with time zone` | RETAINED | the last time this account signed in, rewritten every time the app fetches a new token, so roughly every quarter of an hour it is in use. Another person can be shown it, but only while you both have last-seen turned on. Deleted with the account. |
+| `is_suspended` | `boolean` | RETAINED | whether this account is barred from signing in. It is checked on every request, but nothing in this build ever sets it for a real person -- the only row that carries it is the placeholder that deleted accounts are pointed at. |
+| `suspended_at` | `timestamp with time zone` | RETAINED | when an account was barred. Nothing in this build sets it for a real person and nothing reads it; the only row with a value is the placeholder that deleted accounts are pointed at. |
+| `suspension_reason` | `text` | RETAINED | free text saying why an account was barred. Nothing in this build writes it for a real person and nothing reads it; the only row with a value is the placeholder, whose text explains what that row is. Were it ever used, it would hold one person's written judgement of another, with nothing setting an end date. |
+| `last_seen_enabled` | `boolean` | RETAINED | whether this user publishes last-seen. D4: it gates BOTH DIRECTIONS — a user whose flag is FALSE must not be shown anyone else's last_seen_at either. Turning yours off makes you blind too. Enforced query-side, in both directions. |
+
+### `profiles`
+
+| Column | Type | Kept? | What it is |
+|---|---|---|---|
+| `user_id` | `uuid` | RETAINED | whose profile this would be. Nothing in this build creates a profile, so the table is empty; a row that did exist would be deleted when the account was deleted. |
+| `created_at` | `timestamp with time zone` | RETAINED | when the profile row was made. Nothing in this build creates one, so no row and no value exists. |
+| `updated_at` | `timestamp with time zone` | RETAINED | when the profile row last changed. Nothing in this build creates or changes one, so no row and no value exists. |
+| `display_name` | `text` | RETAINED | a name to show other people. Nothing in this build writes it -- no screen asks for a name and no request carries one -- so it is empty. It is the one column in this database where a name could ever be kept, it has no length limit, and a future version could start filling it without any change to the schema. |
+| `anonymization_settings` | `jsonb` | RETAINED | how much your voice is altered. Nothing in this build writes it; the setting the app actually uses is kept on your own phone and never sent to us, so this column is empty. |
+| `preferences` | `jsonb` | RETAINED | a free-form store for app settings. Nothing in this build writes it, so it is empty, and nothing in the schema limits what a later version could put in it. |
+
+## Asking to be listened to, and the call
+
+A request to be heard, the pairing it led to, and what was said about it afterwards. Read the account-deletion wording in these tables carefully: a `shares` row is destroyed with the account, while a `calls` or `feedbacks` row is not. `boundaries` and `listener_availability` are a listener's own limits and on/off switch, and nothing in this build writes to either of them.
+
+### `shares`
+
+| Column | Type | Kept? | What it is |
+|---|---|---|---|
+| `id` | `uuid` | RETAINED | the identifier for one request to be listened to. The whole row, this included, is deleted when the person who made it deletes their account. No code creates a row in this table at this commit. |
+| `created_at` | `timestamp with time zone` | RETAINED | when the person asked to be listened to. Deleted with the rest of the row when they delete their account. |
+| `updated_at` | `timestamp with time zone` | RETAINED | when this row was last changed, set by the database when the row is created and by a trigger on any later change. Deleted with the rest of the row when the person deletes their account. |
+| `sharer_id` | `uuid` | RETAINED | which account asked to be listened to. Deleting that account deletes this whole row, including everything the person wrote in it. |
+| `topic` | `text` | RETAINED | the subject the person chose for the conversation -- the app offers Confession, Letting out, Advice, Grief, Just talking and Hard to say -- and some of those say something about what the person is going through. The server stores whatever word arrives without checking it against a list. No code writes this column at this commit. |
+| `tone` | `text` | RETAINED | how heavy the person said the thing is -- the app offers Light, Heavy and A lot -- which is a statement about how bad they are feeling. The server stores whatever word arrives without checking it against a list. No code writes this column at this commit. |
+| `preview_text` | `text` | RETAINED | up to 240 characters the person wrote in their own words about what they are going through, which a stranger reads before deciding whether to listen. It is deleted along with the rest of the row when they delete their account. No code writes this column at this commit. |
+| `duration_minutes` | `integer` | RETAINED | how many minutes the person asked for -- 5, 10, 15 or 30, where 30 is only offered on the paid plan, so this also records whether they were a paying subscriber at the time. No code writes this column at this commit. |
+| `allow_local_matches` | `boolean` | RETAINED | a switch nothing uses. Its name suggests matching people by where they are, but no code reads or writes it, the app asks for no location permission, and it has no screen that would collect a location -- so no location is involved. |
+| `priority_matching` | `boolean` | RETAINED | a switch nothing uses, apparently meant to put a request nearer the front of the queue. No code reads or writes it. |
+| `status` | `share_status` | RETAINED | whether the request was still waiting, had been matched, was cancelled, or ran out of time. No code changes it at this commit, so every row would read still-waiting whatever actually happened. |
+| `expires_at` | `timestamp with time zone` | RETAINED | when the request was meant to stop being offered to listeners. No code writes or reads it; the five-minute limit the running system actually applies is held elsewhere and never reaches this column. |
+| `matched_at` | `timestamp with time zone` | RETAINED | when a listener took the request. No code writes this at this commit, so it is empty on every row. |
+| `matched_listener_id` | `uuid` | RETAINED | which account agreed to listen. If that listener deletes their account this is emptied, and the whole row goes if the person who made the request deletes theirs. No code writes it at this commit. |
+| `metadata` | `jsonb` | RETAINED | an open-ended store the schema labels as being for analytics and debugging, with no fixed list of what may be put in it. No code writes it at this commit, so it is empty on every row; because it is open-ended, nothing in the schema limits what a future version could place here. |
+
+### `calls`
+
+| Column | Type | Kept? | What it is |
+|---|---|---|---|
+| `id` | `uuid` | RETAINED | the identifier for one conversation between two people, and the key that ties a report and a saved chat thread back to the same pair. No code creates a row in this table at this commit. |
+| `created_at` | `timestamp with time zone` | RETAINED | when this call record was created, which is when the two people were paired. It stays readable after either of them deletes their account. |
+| `updated_at` | `timestamp with time zone` | RETAINED | when this row was last changed, set by the database when the row is created and by a trigger on any later change. Nothing changes rows in this table at this commit, so it equals the creation time. |
+| `share_id` | `uuid` | RETAINED | the share this call came from, or empty once that share is gone -- which is what happens when the person who asked to be listened to deletes their account. Emptied rather than blocking that deletion: see 006_delete_account_share_cascade.sql. No code writes it at this commit. |
+| `sharer_id` | `uuid` | RETAINED | which account asked to be listened to. If that person deletes their account this is replaced by one shared placeholder used for everyone who has left, so the row still shows that someone spoke to the other party but no longer says who -- and two different people who have left cannot be told apart here. The other party's real account identifier stays in plain view in the same row. |
+| `listener_id` | `uuid` | RETAINED | which account agreed to listen. If that person deletes their account this is replaced by the same shared placeholder, so the row still records that the other party spoke to someone while no longer saying who. |
+| `start_time` | `timestamp with time zone` | RETAINED | when the call was answered. No code writes this at this commit, so it is empty on every row. |
+| `end_time` | `timestamp with time zone` | RETAINED | when the call finished. No code writes this at this commit, so it is empty on every row. |
+| `duration_seconds` | `integer` | RETAINED | how long the two people talked, in seconds. No code writes this at this commit, so it is empty on every row. A value that was written would outlive both accounts. |
+| `status` | `call_status` | RETAINED | whether the call was waiting, ongoing, finished or failed. No code ever changes it at this commit, so every row would read waiting-to-start however the call actually went. |
+| `ended_by` | `call_ended_by` | RETAINED | which of the two people hung up, or whether the system ended it. No code writes this at this commit, so it is empty on every row. |
+| `reason_code` | `text` | RETAINED | a short note on why the call ended. No code writes this at this commit, and the column accepts any text of any length, so there is no fixed list of what it could say. |
+| `webrtc_metadata` | `jsonb` | RETAINED | an open-ended store for technical details of the connection, with no fixed list of what may be put in it. No code writes it at this commit, so it is empty on every row. Because it is open-ended, nothing in the schema limits what a future version could place here, and the ordinary contents of connection diagnostics would include things that identify a person. |
+
+### `feedbacks`
+
+| Column | Type | Kept? | What it is |
+|---|---|---|---|
+| `id` | `uuid` | RETAINED | the identifier for one piece of feedback about a call. The row outlives the accounts of both people who were on that call. No code creates a row in this table at this commit. |
+| `created_at` | `timestamp with time zone` | RETAINED | when the feedback was given. It stays readable after the person who gave it deletes their account. |
+| `call_id` | `uuid` | RETAINED | which call the feedback is about. Because call records are never deleted -- deleting an account only replaces the names on them -- this link, and the feedback attached to it, survive both people deleting their accounts. |
+| `by_user_id` | `uuid` | RETAINED | which of the two people gave the feedback. This is emptied when that person deletes their account, while the rating they gave and anything they typed stay in the database. |
+| `rating` | `feedback_rating` | RETAINED | whether the person said the call helped them, left them neutral, or made them uncomfortable -- a judgement about how a conversation about their distress went, and about the other person in it, which outlives both accounts. No code writes it at this commit; the post-call screen keeps the answer on the phone and there is no endpoint to receive it. |
+| `feedback_text` | `text` | RETAINED | up to 500 characters the person typed in their own words about the call. It stays in the database after they delete their account -- only the link saying it was theirs is removed -- and nothing ever deletes it after that. No code writes it at this commit. |
+
+### `boundaries`
+
+| Column | Type | Kept? | What it is |
+|---|---|---|---|
+| `id` | `uuid` | RETAINED | the identifier of a boundaries record. Nothing in this build creates one, so the table is empty. |
+| `user_id` | `uuid` | RETAINED | which listener the limits belong to. Nothing in this build creates a boundaries record, so the table is empty; a row that did exist would be deleted with the account. |
+| `created_at` | `timestamp with time zone` | RETAINED | when the limits were first set. Nothing in this build creates a boundaries record, so no value exists. |
+| `updated_at` | `timestamp with time zone` | RETAINED | when the limits last changed. Nothing in this build creates or changes a boundaries record, so no value exists. |
+| `topics` | `text[]` | RETAINED | the subjects a listener is willing to hear about. Nothing in this build writes it; the list the app actually uses is kept on the listener's own phone and never sent to us, so this column is empty. |
+| `max_intensity` | `intensity_level` | RETAINED | how heavy a conversation a listener is willing to take. Nothing in this build writes it; the setting the app actually uses stays on the listener's phone, so this column is empty. |
+| `max_duration_minutes` | `integer` | RETAINED | the longest call a listener is willing to take. Nothing in this build writes it; the setting the app actually uses stays on the listener's phone, so this column is empty. |
+| `is_active` | `boolean` | RETAINED | whether a listener's limits are switched on. Nothing in this build reads or writes it, so no value exists. |
+
+### `listener_availability`
+
+| Column | Type | Kept? | What it is |
+|---|---|---|---|
+| `user_id` | `uuid` | RETAINED | which account this row is about -- there is one row per person, so the row itself records that this account offered to listen. The row is deleted when that account is deleted. No code writes this table at this commit. |
+| `updated_at` | `timestamp with time zone` | RETAINED | when this row was last changed, set by the database when the row is created and by a trigger on any later change. Deleted with the row when the account is deleted. |
+| `is_available` | `boolean` | RETAINED | whether this listener is offering to take calls right now. Nothing in this build reads or writes it -- the switch the running system actually uses is a list of account identifiers held in our cache, not this column -- so no value exists. |
+| `capacity` | `integer` | RETAINED | how many conversations at once this listener would accept. Nothing in this build reads or writes it, so no value exists. |
+| `current_load` | `integer` | RETAINED | how many conversations this listener is in at the moment. Nothing in this build reads or writes it, so no value exists. |
+| `boundaries_hash` | `text` | RETAINED | meant to be a short code standing for a listener's declared limits, so that matching can compare them quickly. WHAT IT WOULD BE A CODE OF IS UNVERIFIED: nothing in this build computes or reads it, and the schema does not say which limits go into it or how, so no value exists and we cannot state what one would mean. If anything ever starts writing it, this needs looking at again before it is published, because a stable code derived from a person's declared limits can be compared across accounts. |
+| `last_toggled_at` | `timestamp with time zone` | RETAINED | when this listener last turned their availability on or off. Nothing in this build reads or writes it, so no value exists. |
+
+## Blocking and reporting
+
+Safety records. A report is one person's account of another, it is not checked by anyone, and it outlives both accounts — only the links naming who the two people were are emptied.
+
+### `reports`
+
+| Column | Type | Kept? | What it is |
+|---|---|---|---|
+| `id` | `uuid` | RETAINED | the identifier for one report about a conversation. The row outlives both people's accounts. |
+| `created_at` | `timestamp with time zone` | RETAINED | when the report was filed. It stays readable after both people have deleted their accounts. |
+| `updated_at` | `timestamp with time zone` | RETAINED | when this report last changed, set by the database when the row is created and by a trigger on any later change. Nothing changes a report after it is filed in this build, so it equals the time it was filed. |
+| `call_id` | `uuid` | RETAINED | which conversation the report is about. Because call records are never deleted, this link survives both people deleting their accounts, so the report can still be tied to the pairing it came from. |
+| `reporter_user_id` | `uuid` | RETAINED | who filed the report. Taken from the signed-in account and never from anything the sender can choose, so a report cannot be filed in someone else's name. It is emptied when that person deletes their account, while the report and everything they wrote in it stay. |
+| `reported_user_id` | `uuid` | RETAINED | who the report is about. It is worked out from who else was in the conversation, never taken from the request, so nobody can file a report naming a person they never spoke to. It is emptied when that person deletes their account -- but the report itself, and what was said about them, stay in the database after they have gone, and they cannot remove it. |
+| `reason` | `text` | RETAINED | why the report was filed, in up to 200 characters chosen by the person filing it. This is one person's account of another, it is not checked by anyone, and it outlives both accounts. |
+| `details` | `text` | RETAINED | up to 1000 characters the person filing the report wrote in their own words about what the other person did. It is an untested allegation about someone else, it survives both people deleting their accounts, and the person it is about cannot see it or remove it. |
+| `block_requested` | `boolean` | RETAINED | whether the person filing the report also asked not to be contacted by the other person again. Survives both accounts. |
+| `reviewed_at` | `timestamp with time zone` | RETAINED | when somebody looked at this report. Nothing in this build writes it and nothing reads it -- there is no screen or endpoint anywhere in this build for reviewing a report -- so it is empty on every row. |
+| `reviewed_by` | `uuid` | RETAINED | which account reviewed this report. Nothing in this build writes it and nothing reads it, so it is empty on every row; a value that was written would be emptied if that reviewer's account were deleted. |
+| `action_taken` | `text` | RETAINED | free text saying what was done about this report. Nothing in this build writes it and nothing reads it, so it is empty on every row. Were it ever used it would hold a decision made about a person, with no limit on what it could say. |
+| `resolution` | `text` | RETAINED | free text saying how this report was settled. Nothing in this build writes it and nothing reads it, so it is empty on every row. |
+| `conversation_id` | `uuid` | RETAINED | the conversation a report is about, nulled when that conversation is swept. SET NULL and not CASCADE, so leaving does not destroy the case. |
+
+### `blocks`
+
+| Column | Type | Kept? | What it is |
+|---|---|---|---|
+| `id` | `uuid` | RETAINED | the identifier of a block record. Nothing in this build creates one, so the table is empty. |
+| `created_at` | `timestamp with time zone` | RETAINED | when a block was made. Nothing in this build creates a block record here, so no value exists. |
+| `blocker_user_id` | `uuid` | RETAINED | who did the blocking. Nothing in this build writes it -- blocks are kept outside this table, on your phone and in our cache -- so this column is empty; a row that did exist would be deleted with the blocker's account. |
+| `blocked_user_id` | `uuid` | RETAINED | who was blocked. Nothing in this build writes it, so this column is empty; a row that did exist would be deleted if EITHER person deleted their account, which would take the blocker's protection away with it. |
+
+## Paying
+
+Ordinary commercial records, kept on a different basis from everything above, and the only place in this database that holds a real phone number. These rows are deleted with the account.
+
+### `payments`
+
+| Column | Type | Kept? | What it is |
+|---|---|---|---|
+| `id` | `uuid` | RETAINED | the identifier for one attempt to pay. Deleted with the account. |
+| `user_id` | `uuid` | RETAINED | which account was paying. The whole payment record is deleted when that account is deleted. |
+| `created_at` | `timestamp with time zone` | RETAINED | when the payment was started, which dates your use of the paid plan. Deleted with the account. |
+| `updated_at` | `timestamp with time zone` | RETAINED | when this payment record last changed, which in practice is when the money either landed or failed. Deleted with the account. |
+| `checkout_request_id` | `text` | RETAINED | the gateway's id for this attempt, and the key that stops one payment result being applied twice. It is a Daraja CheckoutRequestID or a PalPluss transaction id, depending on which gateway was used. Deleted with the account. |
+| `merchant_request_id` | `text` | RETAINED | a second reference the payment gateway gives us for the same attempt, kept so a payment can be traced with them if something goes wrong. Deleted with the account. |
+| `plan` | `text` | RETAINED | whether you were paying for a month or a year. Deleted with the account. |
+| `amount_kes` | `integer` | RETAINED | how many shillings we asked for. Checked against the amount the gateway says was actually paid before anything is granted. Deleted with the account. |
+| `phone_number` | `text` | RETAINED | THE PHONE NUMBER YOU TYPED IN TO PAY, stored exactly as you typed it. This is a real mobile number and it identifies you -- it is the most identifying thing in this database, and on a service that otherwise asks for nothing it is the one field that could be matched to a person by name through the mobile money provider. It is only ever written when someone chooses to pay. It is deleted when you delete your account, and your payment record goes with it. |
+| `status` | `payment_status` | RETAINED | whether this attempt was waiting, succeeded or failed. Deleted with the account. |
+| `result_code` | `integer` | RETAINED | the code the payment gateway returned for this attempt, kept as they sent it so a payment can be reconciled with them. Deleted with the account. |
+| `result_desc` | `text` | RETAINED | the gateway's own sentence describing what happened to the payment, for example that it worked or that there was not enough money. Stored as they wrote it. Deleted with the account. |
+| `mpesa_receipt_number` | `text` | RETAINED | the M-Pesa confirmation number, whichever gateway reported it. It is your proof of payment and it appears on your mobile money statement, so it is a value that ties this record to your phone's transaction history. Deleted with the account. |
+| `completed_at` | `timestamp with time zone` | RETAINED | when the payment finished, successfully or not. Deleted with the account. |
+| `raw_callback` | `jsonb` | RETAINED | the whole message the payment gateway sent us about your payment, stored word for word. Nothing removes or filters any part of it first, so whatever the gateway chooses to tell us about the payer is kept here as they sent it. WHAT A REAL ONE CONTAINS IS NOT FULLY VERIFIED: the shape documented for this gateway carries the amount, the receipt number, the date and the phone number, and no name -- but nothing in our code would strip a name, or anything else, if one were ever sent. Deleted with the account. |
+| `provider` | `text` | RETAINED | which payment gateway issued the id for this attempt -- daraja, meaning Safaricom directly, or palpluss. Deleted with the account. |
+| `reference` | `text` | RETAINED | the short reference we generated and sent to the gateway, which PalPluss echoes back to us; it is capped at 12 characters by their API. Deleted with the account. |
+
+### `subscriptions`
+
+| Column | Type | Kept? | What it is |
+|---|---|---|---|
+| `id` | `uuid` | RETAINED | the identifier for one paid subscription. Deleted with the account. |
+| `user_id` | `uuid` | RETAINED | whose subscription this is. The whole row is deleted when that account is deleted. |
+| `created_at` | `timestamp with time zone` | RETAINED | when this subscription record was made. Deleted with the account. |
+| `updated_at` | `timestamp with time zone` | RETAINED | when this row last changed, set by the database when the row is created and by a trigger on any later change -- in practice when the subscription was closed after running out. Deleted with the account. |
+| `provider` | `subscription_provider` | RETAINED | which payment service the money came through. Deleted with the account. |
+| `provider_subscription_id` | `text` | RETAINED | the payment gateway's reference for the payment that bought this subscription, kept so the two records can be matched up. Deleted with the account. |
+| `provider_customer_id` | `text` | RETAINED | a column for a customer number held by the payment service. Nothing in this build writes it and nothing reads it, so it is empty on every row. |
+| `tier` | `subscription_tier` | RETAINED | which plan was bought. Deleted with the account. |
+| `started_at` | `timestamp with time zone` | RETAINED | when the paid period began, which is the moment the money landed. Deleted with the account. |
+| `expires_at` | `timestamp with time zone` | RETAINED | when the paid period runs out. This is the value that decides whether you have paid access right now. Deleted with the account. |
+| `cancelled_at` | `timestamp with time zone` | RETAINED | when a subscription was cancelled. It is checked every time we work out whether you have paid access, but nothing in this build ever sets it -- there is no way to cancel in the app -- so it is empty on every row. |
+| `is_active` | `boolean` | RETAINED | whether this subscription is still open. Set when the payment lands and set back when the paid period has run out. Deleted with the account. |
+| `provider_data` | `jsonb` | RETAINED | a small open-ended store kept alongside the subscription. In this build it holds the M-Pesa receipt number, which plan was bought and our own short payment reference. It has no fixed list of what may be put in it, so nothing in the schema limits what a later version could add. Deleted with the account. |
+
+## Logs, and the parts that are not about you
+
+An activity log that nothing in this build writes to, and the published list of crisis helplines, which holds no information about any person.
+
+### `audit_logs`
+
+| Column | Type | Kept? | What it is |
+|---|---|---|---|
+| `id` | `uuid` | RETAINED | the identifier of one entry in the activity log. Nothing in this build writes to this table, so it is empty. |
+| `created_at` | `timestamp with time zone` | RETAINED | when the logged thing happened. Nothing in this build writes to this table, so no value exists; an entry that was written would stay after the account was deleted. |
+| `event_type` | `text` | RETAINED | a short name for what happened. Nothing in this build writes to this table, so no value exists, and there is no fixed list of what the names could be. |
+| `user_id` | `uuid` | RETAINED | which account the entry is about. Nothing in this build writes to this table. If an entry did exist, deleting the account would empty this one column and leave the rest of the entry, including the time, in place. |
+| `metadata` | `jsonb` | RETAINED | an open-ended store for whatever detail an entry carries, with no fixed list of what may be put in it. Nothing in this build writes to this table, so it is empty, and nothing in the schema limits what a later version could place here. |
+| `ip_address` | `inet` | RETAINED | a column for the internet address a request came from. AN IP ADDRESS CAN IDENTIFY A PERSON, and roughly where they are, through their internet provider. Nothing in this build writes it, so it is empty today -- but it is worth saying plainly that the column exists, that a single line in a future version would start filling it with no change to the schema, and that it would NOT be removed when an account was deleted: deleting an account empties only the account link on these rows. |
+| `user_agent` | `text` | RETAINED | a column for what the request said about the app and phone it came from, which narrows down a device. Nothing in this build writes it, so it is empty; as with the address above, it would not be removed when an account was deleted. |
+
+### `crisis_resources`
+
+| Column | Type | Kept? | What it is |
+|---|---|---|---|
+| `id` | `uuid` | RETAINED | the identifier of one crisis helpline in our published list. This table holds no information about any person -- it is reference material we ship, the same for everybody, and nothing in it changes when you delete your account. |
+| `created_at` | `timestamp with time zone` | RETAINED | when this helpline was added to our list. Not about a person. |
+| `updated_at` | `timestamp with time zone` | RETAINED | when this helpline's details last changed, maintained by the database. Not about a person. |
+| `locale` | `text` | RETAINED | the language this helpline entry is written in. Not about a person: it describes the entry, not anyone reading it. |
+| `country_code` | `text` | RETAINED | the country this helpline serves. It describes the helpline, NOT where you are -- nothing records which entries you looked at, and the app does not ask for your location. |
+| `name` | `text` | RETAINED | the name of the organisation, for example Befrienders Kenya. Not about a person. |
+| `description` | `text` | RETAINED | a line describing what the organisation offers. Not about a person. |
+| `phone` | `text` | RETAINED | the helpline's own public telephone number. This is the organisation's number, not yours, and nothing records whether you called it. |
+| `url` | `text` | RETAINED | the organisation's website. Not about a person, and nothing records whether you opened it. |
+| `display_order` | `integer` | RETAINED | where this entry sits in the list. Not about a person. |
+| `is_active` | `boolean` | RETAINED | whether this entry should still be shown. Not about a person. |
 
 
-52 retained, 8 ephemeral, 0 undocumented, 60 columns in total.
+187 retained, 8 ephemeral, 0 undocumented, 195 columns in total across 19 tables.

@@ -1,13 +1,37 @@
 <?xml version="1.0" encoding="utf-8"?><!--
-   Sample backup rules file; uncomment and customize as necessary.
-   See https://developer.android.com/guide/topics/data/autobackup
-   for details.
-   Note: This file is ignored for devices older than API 31
-   See https://developer.android.com/about/versions/12/backup-restore
+    What may leave this phone in a backup. Android 11 and below (API 30-).
+    data_extraction_rules.xml says the same thing for API 31+; BOTH are needed,
+    because each is ignored by the versions the other covers.
+
+    THE DEVICE ID IS THE WHOLE CREDENTIAL. POST /auth/anonymous takes deviceId and
+    nothing else (auth/dto/auth.dto.ts:4-11) and returns a bearer token for the
+    matching row (auth.service.ts:53-90). There is no password, no second factor and
+    no proof of possession. So whoever holds the string holds the account.
+
+    It lives in SharedPreferences: `ongero_session` holds the device id, the bearer
+    token, its expiry and the server's user id (SessionManager.kt:87), and
+    `ongero_prefs` holds `anonymous_user_id`, which SessionManager.legacyId()
+    (SessionManager.kt:62-63) ADOPTS as the device id when the session file has none
+    — so excluding one and not the other would leave the account recoverable from
+    the other.
+
+    This file shipped as the Android Studio template with every rule commented out,
+    which means the default applied and both files were backed up. For an anonymous
+    mental-health service that is the account — its conversations, its call records,
+    its subscription — restorable by anyone who can restore the user's cloud backup.
+
+    Everything else still backs up. A person who restores a phone keeps their
+    boundaries and their blocked list; what they do not keep is a credential, and
+    the app signs in as a new install, which is what "anonymous, per install" means.
 -->
 <full-backup-content>
+    <exclude domain="sharedpref" path="ongero_session.xml"/>
+    <exclude domain="sharedpref" path="ongero_prefs.xml"/>
     <!--
-   <include domain="sharedpref" path="."/>
-   <exclude domain="sharedpref" path="device.xml"/>
--->
+        filesDir holds the pending-keep Quiet Mode transcript, which owner decision
+        D6 allows to sit in plaintext for up to 24 hours. The threat model D6
+        accepted was someone holding the UNLOCKED PHONE. A cloud backup is a
+        different threat and was not in it, so the transcript does not leave either.
+    -->
+    <exclude domain="file" path="."/>
 </full-backup-content>
