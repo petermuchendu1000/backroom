@@ -243,8 +243,24 @@ object OngeroFaq {
         //                                                media, report evidence and
         //                                                anonymised call records.
         //
+        // CORRECTED AGAIN, after measuring rather than reading the decisions. Two
+        // bullets written from D2 and D3 as DECISIONS were false as BUILT:
+        //
+        //   "Your phone signs its messages"  — D2's per-message signatures are NOT
+        //     BUILT. conversation_outbox.sender_key_id and .signature exist and
+        //     nothing writes them, there is no key-registration endpoint, and the send
+        //     statement names only (conversation_id, sender_id, sender_n, body,
+        //     media_id). The CONCLUSION held — we can link an account's conversations
+        //     — but by users.device_id, which is permanent and is the whole credential.
+        //     Naming a mechanism that does not exist is still a false sentence.
+        //   "Nothing that carries between conversations" — the conversation list serves
+        //     the peer's users.id as peer_id (conversations.sql.ts:266,
+        //     conversations.service.ts:348) and the client stores it
+        //     (ConversationsApi.kt:139). Talk to the same person twice and their app
+        //     sees the same account. Someone deciding what to disclose needs that.
+        //
         // What stays true, and is worth keeping: voice is never recorded, we ask for no
-        // name or number, and the person you talk to learns nothing about you.
+        // name or number, and the person you talk to learns no name.
         //
         // This says "anonymous to each other, not invisible to us", which is the honest
         // shape of it. Overclaiming here is worse than claiming less: someone decides
@@ -256,15 +272,17 @@ object OngeroFaq {
 
             • Your voice is modified in real-time so you can't be recognized
             • A number, not a name - we never ask for your name, email, or phone number
-            • Nothing that carries between conversations
+            • If you talk to the same person again, their app can tell it is the same
+              account. Not your name - but not a fresh start either
 
             What we hold:
 
             • We never record calls. No audio is stored, anywhere, ever
             • Messages wait on our server only until the other phone collects them
             • A conversation you both choose to keep is stored until one of you leaves it
-            • Your phone signs its messages, so we can tell that two conversations came
-              from the same phone. We use this to stop people who abuse the service
+            • Your account has one permanent identifier with us, so we can tell that two
+              conversations came from the same account. We use this to stop people who
+              abuse the service
             • If someone reports you, that report is kept for 90 days - including after
               you delete your account
 
@@ -281,15 +299,17 @@ object OngeroFaq {
 
             • Sauti yako inabadilishwa wakati wa mazungumzo ili usitambulike
             • Namba, si jina - hatuombi jina lako, barua pepe, au nambari ya simu
-            • Hakuna kinachoendelea kutoka mazungumzo moja hadi mengine
+            • Ukiongea na mtu yule yule tena, programu yake inaweza kujua ni akaunti ile
+              ile. Si jina lako - lakini si mwanzo mpya pia
 
             Tunachohifadhi sisi:
 
             • Hatuhifadhi sauti ya simu. Hakuna sauti inayohifadhiwa popote, kamwe
             • Ujumbe unasubiri kwenye seva yetu hadi simu ya mwenzako iuchukue
             • Mazungumzo mnayokubaliana wote wawili kuyahifadhi yatabaki hadi mmoja wenu aondoke
-            • Simu yako inatia saini ujumbe wake, hivyo tunaweza kujua kwamba mazungumzo
-              mawili yametoka kwenye simu moja. Tunatumia hii kuzuia wanaotumia vibaya huduma
+            • Akaunti yako ina kitambulisho kimoja cha kudumu kwetu, hivyo tunaweza kujua
+              kwamba mazungumzo mawili yametoka kwenye akaunti moja. Tunatumia hii kuzuia
+              wanaotumia vibaya huduma
             • Mtu akikuripoti, ripoti hiyo inahifadhiwa kwa siku 90 - hata baada ya
               kufuta akaunti yako
 
