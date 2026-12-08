@@ -204,6 +204,27 @@ jobs:
           --health-interval 10s
           --health-timeout 5s
           --health-retries 5
+
+      # The block-cleanup specs need a REAL Redis and refuse to pass without one:
+      # pointed at a closed port they report 12 failed / 0 passed / 0 skipped. A spec
+      # that SKIPPED when Redis was absent would go green here and the cleanup would
+      # rot unnoticed, which is the failure this whole job exists to prevent.
+      #
+      # PUBLISHED ON 6380, NOT 6379, ON PURPOSE. The spec connects to
+      # REDIS_TEST_URL ?? redis://127.0.0.1:6380/9 and FLUSHDBs it between tests, and
+      # it deliberately does NOT fall back to REDIS_URL so that running the suite can
+      # never wipe a deployed Redis. Publishing the throwaway service on the scratch
+      # port is what lets one spec run here and on a developer's machine with no CI
+      # branch inside it.
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6380:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
     # ONE SET OF VARIABLES SERVES CI AND A DEVELOPER'S MACHINE, so that no spec has to
     # contain a CI branch. src/config/configuration.ts reads POSTGRES_*, and both
     # real-DB specs resolve `POSTGRES_x ?? PGx ?? <default>` and then forward
@@ -233,6 +254,9 @@ jobs:
       POSTGRES_USER: ongero
       POSTGRES_PASSWORD: ci_only_not_a_secret
       POSTGRES_DB: postgres
+      # Database 9, matching the spec's own default, so the FLUSHDB it runs
+      # between tests cannot reach anything else even on this throwaway service.
+      REDIS_TEST_URL: redis://127.0.0.1:6380/9
     steps:
       - uses: actions/checkout@v4
 
@@ -274,7 +298,7 @@ jobs:
       # passing one, so jest exiting 1 on "No tests found" is the behaviour we want.
       # Same guard as the Go and Android jobs, for the same reason: `npm test` exits 0
       # for a spec file that has quietly stopped collecting tests, so BUILD SUCCESSFUL
-      # does not prove the suite ran. 387 across 20 suites on this commit, measured by
+      # does not prove the suite ran. 399 across 21 suites on this commit, measured by
       # this same awk line against a unix-socket PostgreSQL 15.20 after the
       # integration pass. Raise it in the same commit that adds tests -- it sat at 127
       # while the suite grew to 225, which would have let 98 tests disappear without
@@ -343,7 +367,7 @@ jobs:
           npm test 2>&1 | tee "$log"
           total=$(awk '/^Tests:/ {for (i = 1; i <= NF; i++) if ($i == "total") print $(i-1)}' "$log" | tail -1)
           echo "Jest: ${total:-0} test(s) total"
-          test "${total:-0}" -ge 387
+          test "${total:-0}" -ge 399
 
   android:
     name: app (Android unit tests)

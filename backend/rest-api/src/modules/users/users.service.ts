@@ -1,11 +1,14 @@
-import { Injectable, Logger, NotFoundException } from '@nestjs/common';
+import { Inject, Injectable, Logger, NotFoundException } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { InjectRepository } from '@nestjs/typeorm';
 import { promises as fs } from 'fs';
+import type Redis from 'ioredis';
 import * as path from 'path';
 import { Repository } from 'typeorm';
 
 import { User } from '../../database/entities/user.entity';
+import { purgeBlocksForDeletedAccount } from '../redis/blocked-users.purge';
+import { REDIS_CLIENT } from '../redis/redis.module';
 
 /**
  * The id that reaches purgeMedia comes from a verified JWT, so it is already
@@ -60,6 +63,7 @@ export class UsersService {
   constructor(
     @InjectRepository(User) private readonly users: Repository<User>,
     private readonly config: ConfigService,
+    @Inject(REDIS_CLIENT) private readonly redis: Redis,
   ) {}
 
   /**
@@ -72,6 +76,20 @@ export class UsersService {
    * it into a 500 would tell the caller the deletion failed when it did not.
    * The expiry sweeper is the documented backstop for the leftovers (owner
    * decision D1).
+   *
+   * BLOCKS ARE NOT IN POSTGRES. The `blocks` table has no writer (see
+   * 009_retention_comments.sql:161) — blocks live in Redis, one SET per blocker,
+   * written with no expiry on purpose by the signalling service
+   * (ws-signaling/internal/redis/client.go:310-317). So the CASCADE above
+   * reaches none of them, and before this they outlived the account in both
+   * directions: the deleted account's own list, and the deleted id sitting
+   * inside other people's lists. Each surviving pair was a durable record that
+   * one anonymous account refused contact with another, outliving both. The
+   * privacy page promises deletion; this is where that promise is kept.
+   *
+   * TWO SEPARATE try/catch BLOCKS, not one. They are independent cleanups of
+   * independent stores, and sharing a catch would mean a failed media unlink
+   * silently skipped the Redis purge.
    */
   async deleteAccount(userId: string): Promise<{ deleted: true }> {
     const result = await this.users.delete({ id: userId });
@@ -85,6 +103,30 @@ export class UsersService {
       // Presence and shape only — never the path's contents.
       this.logger.error(
         `media purge failed for a deleted account: ${(err as Error).message}`,
+      );
+    }
+
+    try {
+      await this.purgeBlocks(userId);
+    } catch (err) {
+      // SAME TRADE AS THE MEDIA PURGE ABOVE, and for the same reason: the users
+      // row is already gone by the time we get here, so raising would tell the
+      // caller the deletion failed when it did not, and a retried DELETE now
+      // answers 401 (the token no longer resolves to a row) rather than
+      // retrying this.
+      //
+      // But it is logged as an ALARM, not as a note. What is left behind is not
+      // a stale cache entry: it is a record of who refused contact with whom,
+      // surviving an account the product told its owner was deleted. A human has
+      // to see this line and go and clean it up by hand, so it says so, and it
+      // names the id — which belongs to an account that no longer exists — so
+      // that the cleanup is actually possible. There is deliberately no retry
+      // queue; that is a feature, not this fix.
+      this.logger.error(
+        `ALARM: account ${userId} was deleted but its Redis blocks were NOT ` +
+          `purged (${(err as Error).message}). A record of who blocked whom ` +
+          `has outlived a deleted account. Nothing will retry this: the ` +
+          `blocked_users:* sets need cleaning by hand.`,
       );
     }
 
@@ -143,6 +185,27 @@ export class UsersService {
     }
 
     return { lastSeenAt: target.lastSeenAt ?? null };
+  }
+
+  /**
+   * Remove the deleted account from the block key space, both directions.
+   *
+   * The work itself, the SCAN-versus-reverse-index decision and the argument
+   * for why removing a deleted id cannot put anyone back in contact are all in
+   * modules/redis/blocked-users.purge.ts, which is also what the real-Redis
+   * spec runs — THOSE bytes, not a retyped copy.
+   */
+  private async purgeBlocks(userId: string): Promise<void> {
+    const result = await purgeBlocksForDeletedAccount(this.redis, userId);
+    // Counts only, never a blocker's id: the whole point of this cleanup is
+    // that who-blocked-whom should not survive the account, and it should not
+    // survive into the log either.
+    this.logger.log(
+      `purged blocks for a removed account: own set ` +
+        `${result.ownSetRemoved ? 'removed' : 'absent'}, removed from ` +
+        `${result.removedFromOtherSets} other list(s) in ${result.scanSteps} ` +
+        `scan step(s)`,
+    );
   }
 
   private async purgeMedia(userId: string): Promise<void> {
