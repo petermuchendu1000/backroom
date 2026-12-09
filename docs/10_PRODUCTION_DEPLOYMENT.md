@@ -547,11 +547,16 @@ git pull
 # 5. Migrations ALONE, while the current API keeps serving. A refusal now costs nothing.
 docker compose -f docker-compose.yml -f docker-compose.prod.yml up --no-deps --no-recreate migrate
 
-# 6. Build, then swap the two services together. ws-signaling must come up WITH OR
-#    BEFORE rest-api: rest-api writes deleted-account tombstones that only the newer
-#    ws-signaling reads, and until it does, a deleted account could still be matched.
+# 6. Build both, then bring ws-signaling up FIRST and wait for it to report healthy
+#    before rest-api. Naming both services in one `up` does NOT order them: the only
+#    ordering rest-api has is its depends_on, and --no-deps switches that off. The
+#    order matters because rest-api writes deleted-account tombstones that only the
+#    newer ws-signaling reads — until it is serving, a deleted account could still
+#    be matched with someone who blocked it.
 docker compose -f docker-compose.yml -f docker-compose.prod.yml build rest-api ws-signaling
-docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d --no-deps rest-api ws-signaling
+docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d --no-deps ws-signaling
+until [ "$(docker inspect -f '{{.State.Health.Status}}' ongero-ws-signaling)" = healthy ]; do sleep 2; done
+docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d --no-deps rest-api
 
 # 7. Only now anything else whose definition changed, one service at a time, e.g.
 #    `up -d --no-deps redis`. Recreating redis runs the one-time RDB-to-AOF conversion,

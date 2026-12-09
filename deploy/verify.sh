@@ -529,6 +529,71 @@ else
 fi
 
 # -------------------------------------------------------------------------
+head_ "7c. The containers are running THIS checkout, not an older build"
+# -------------------------------------------------------------------------
+# Every check above this point passes identically against an image built from any
+# commit, so a green run has never proved that the code you just deployed is the
+# code that is serving. That gap was not theoretical. On the first deploy of the
+# chat work this box was found running a ws-signaling container whose image tag had
+# already moved to a newer build nobody had recreated it with -- `docker ps` showed
+# a bare image id instead of a tag, because the tag no longer pointed at the image
+# the container was made from -- and sections 1 to 7b were green the whole time.
+#
+# Two links are asserted, because either alone leaves a hole:
+#
+#   container <- image     the container was created from the image its tag points
+#                          at NOW, so a build that was never deployed fails here
+#   image <- checkout      the image's build output contains code that exists only
+#                          in this working tree, so a stale image fails here
+#
+# The second link greps the BUILD OUTPUT rather than reading a label or a build
+# argument, because a label can be stamped onto an image whose code is anything at
+# all. These two greps are red against the images this box ran before the chat
+# work: that commit had no conversations module and no tombstone key.
+
+for pair in "rest-api:ongero-rest-api" "ws-signaling:ongero-ws-signaling"; do
+  svc=${pair%%:*}
+  repo=${pair#*:}
+  cid=$($DC ps -q "$svc")
+  if [ -z "$cid" ]; then
+    bad "$svc has no container, so the image it runs cannot be checked"
+    continue
+  fi
+  # `docker images -q` prints nothing and still exits 0 for a missing tag, so the
+  # absence is handled as a value rather than silenced with 2>/dev/null.
+  running_id=$(docker inspect -f '{{.Image}}' "$cid")
+  tagged_id=$(docker images --no-trunc -q "$repo:latest")
+  running12=$(printf '%s' "${running_id#sha256:}" | cut -c1-12)
+  tagged12=$(printf '%s' "${tagged_id#sha256:}" | cut -c1-12)
+  if [ -z "$tagged_id" ]; then
+    bad "$repo:latest does not exist, so there is nothing to compare $svc against"
+  elif [ "$running12" = "$tagged12" ]; then
+    ok "$svc runs the image $repo:latest points at ($running12)"
+  else
+    bad "$svc runs $running12 but $repo:latest is $tagged12 — it was rebuilt and never recreated"
+  fi
+done
+
+# rest-api runs `node dist/main` from WORKDIR /app (backend/rest-api/Dockerfile:29,40),
+# so dist is the code actually answering requests. conversation_members appears only in
+# the conversations SQL, which arrived with 007.
+if $DC exec -T rest-api grep -rq conversation_members dist; then
+  ok "the running rest-api image contains the conversations SQL"
+else
+  bad "no conversation_members anywhere in rest-api's dist — that image predates 007"
+fi
+
+# ws-signaling's tombstone key prefix is a string constant compiled into the binary
+# (backend/ws-signaling/internal/redis/client.go:22), which sits at /root/server. -q is
+# what makes this work on a binary without needing GNU grep's -a: busybox does no
+# binary suppression, and GNU grep still exits 0 on a match with output suppressed.
+if $DC exec -T ws-signaling grep -q deleted_account: server; then
+  ok "the running ws-signaling binary contains the deleted-account tombstone key"
+else
+  bad "no deleted_account: in ws-signaling's binary — that image cannot refuse a deleted account"
+fi
+
+# -------------------------------------------------------------------------
 head_ "8. Webhook signing is configured"
 # -------------------------------------------------------------------------
 whsec=$(docker compose -f docker-compose.yml -f docker-compose.prod.yml \

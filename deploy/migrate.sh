@@ -21,6 +21,9 @@
 #     filename order, and recorded.
 #   * A migration and its ledger row commit together or not at all, so a crash
 #     can never leave "applied but unrecorded" for a transactional migration.
+#     That holds only for a file THIS SCRIPT WRAPS. A file that commits its own
+#     work closes the wrapper, and the ledger INSERT then lands outside it — which
+#     is why such a file is refused below rather than trusted.
 #   * A file whose bytes changed after it was applied stops the deploy. Editing
 #     an applied migration is how two environments silently diverge.
 #   * A database that initdb.d already built is ADOPTED, not re-run. init.sql
@@ -37,6 +40,11 @@
 #     Measured: a file of `BEGIN; CREATE TABLE t; COMMIT; SELECT 1/0;` left the
 #     table in place, wrote no ledger row, and printed "the database is unchanged
 #     by it ... nothing needs undoing".
+#     This was first written down in 009_retention_comments.sql:74-81, which names
+#     the mechanism, quotes both warnings verbatim and names 006 as doing it —
+#     and then 010 shipped the same day carrying the same BEGIN/COMMIT. A comment
+#     that identifies a defect is not a guard against it, which is why this is a
+#     refusal in code rather than a note to the next author.
 #
 # WHAT IT DOES NOT DO
 #
