@@ -30,7 +30,6 @@ object ThreadCopy {
     const val COMPOSER_PLACEHOLDER = "Type what you want to say"
 
     const val SEND = "Send"
-    const val ATTACH = "Add a photo"
     const val BACK = "Back"
 
     /**

@@ -16,7 +16,6 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.Send
-import androidx.compose.material.icons.outlined.AddPhotoAlternate
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -66,7 +65,6 @@ fun ThreadScreen(
     onDraftChange: (String) -> Unit,
     onSend: () -> Unit,
     onRetry: (ChatMessage) -> Unit = {},
-    onAttach: () -> Unit = {},
     onBack: () -> Unit = {},
 ) {
     val composer = ThreadRules.composer(state)
@@ -128,7 +126,6 @@ fun ThreadScreen(
                 draft = draft,
                 onDraftChange = onDraftChange,
                 onSend = onSend,
-                onAttach = onAttach,
             )
 
             is ThreadRules.Composer.Disabled -> Text(
@@ -149,16 +146,24 @@ private fun ComposerRow(
     draft: String,
     onDraftChange: (String) -> Unit,
     onSend: () -> Unit,
-    onAttach: () -> Unit,
 ) {
     Row(
         modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 10.dp),
         verticalAlignment = Alignment.Bottom,
     ) {
-        IconButton(onClick = onAttach) {
-            Icon(Icons.Outlined.AddPhotoAlternate, contentDescription = ThreadCopy.ATTACH)
-        }
-        Spacer(Modifier.size(4.dp))
+        // NO ATTACH BUTTON, and like the call icon this is the second answer rather
+        // than an omission. One was added here and removed: a photo cannot be SHOWN
+        // yet, by either side. MessageBubble renders text only, ChatMessage carries no
+        // mediaId, and the project has no image-loading dependency at all. MediaApi
+        // would happily upload the bytes and the recipient would receive a bubble
+        // saying nothing, having paid for the data.
+        //
+        // Building it is a feature, not a wiring change: an image loader that can send
+        // a bearer token (the media URL is authenticated), a mediaId on ChatMessage, an
+        // image case in MessageBubble with its own loading and failed states, and a way
+        // to carry the id on BOTH paths — REST for a thread, and a new ChatWire frame
+        // for a live call, which has no media frame today. D8's refusal copy is already
+        // written and tested; it is the display half that does not exist.
         OutlinedTextField(
             value = draft,
             onValueChange = onDraftChange,
