@@ -357,7 +357,10 @@ fun QuietCallContent(
 }
 
 @Composable
-private fun MessageBubble(message: ChatMessage, onRetry: () -> Unit) {
+// internal, not private: ThreadScreen renders the same transcript outside a call, and a
+// second bubble would be a second answer to "what does a refused photo look like". D8's
+// distinction between NOT_SENT and REFUSED is drawn here and must be drawn once.
+internal fun MessageBubble(message: ChatMessage, onRetry: () -> Unit) {
     val mine = message.fromMe
     // D8: a REFUSED attachment is not retryable. The server looked at the bytes and
     // said no, so the same file will be refused identically, and a tap target here

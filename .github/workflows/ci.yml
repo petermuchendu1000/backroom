@@ -455,8 +455,12 @@ jobs:
           }
           JSON
 
-      # Invoked via `sh` because gradlew is committed without its executable bit
-      # (mode 100644), so ./gradlew fails with exit 126 on Linux and macOS.
+      # Invoked via `sh` rather than ./gradlew. The reason this comment used to give —
+      # that gradlew is committed without its executable bit, mode 100644 — is no longer
+      # true: 924c58d set it, and `git ls-files -s gradlew` reports 100755. `sh gradlew`
+      # works either way, so it is kept for the case where a checkout arrives without
+      # permission bits (a zip export, a filesystem that has none) rather than for a
+      # missing bit this repository actually has.
       - name: Unit tests
         run: sh gradlew :app:testDebugUnitTest --no-daemon
 
@@ -464,14 +468,15 @@ jobs:
       # count at the default log level, so "BUILD SUCCESSFUL" above does not prove
       # the suite ran. This asserts on the JUnit report Gradle writes and surfaces
       # the counts in the log. The floor is the current suite size, measured by this
-      # same script: 217 across 30 suites on this commit, of which 21 are AccountWipe,
+      # same script: 224 across 31 suites on this commit, of which 21 are AccountWipe,
       # 20 are CallClock (10 of them the outage rule that bounds a vanished peer),
       # 15 are ConversationsApi (the send-verdict wire), 11 are ChatCodec,
       # 12 are CallEscalation (consent before any microphone opens), 11 are
       # MediaApi (a server fault is not a bad photo),
       # 11 are ConversationListRules (last seen, state and badge), 8 are
       # ConversationListMapper (wire row -> rendered row),
-      # 10 are UsersApi (the Delete Account wire), 6 are
+      # 10 are UsersApi (the Delete Account wire), 7 are ThreadRules (whether a
+      # thread may be typed into, and what it says instead when it may not), 6 are
       # SettingsCopy, 5 are the chat retry guard and 3 are AccountWipeStorage. Raise it in the same commit that adds tests — it had
       # drifted 11 behind once already, which is 11 tests that could have been
       # deleted without CI noticing.
@@ -483,7 +488,7 @@ jobs:
       # is not hypothetical — it happened on this branch, and an unresolvable import
       # in one excluded file made all 110 tests unrunnable.
       - name: Assert the unit tests actually ran
-        run: python3 .github/scripts/assert_junit_results.py app/build/test-results/testDebugUnitTest 217
+        run: python3 .github/scripts/assert_junit_results.py app/build/test-results/testDebugUnitTest 224
 
       # The release-build guard, which nothing exercised until now.
       #

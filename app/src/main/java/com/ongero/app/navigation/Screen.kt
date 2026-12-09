@@ -39,6 +39,15 @@ sealed class Screen(val route: String) {
         fun createRoute(callId: String) = "report/$callId"
     }
 
+    // Conversations
+    //
+    // A kept conversation outlives the call it came from, so these are reachable from
+    // Home rather than only from a call that has ended.
+    object Conversations : Screen("conversations")
+    object Thread : Screen("conversations/{conversationId}") {
+        fun createRoute(conversationId: String) = "conversations/$conversationId"
+    }
+
     // Settings
     object Settings : Screen("settings")
     object BlockedUsers : Screen("settings/blocked")

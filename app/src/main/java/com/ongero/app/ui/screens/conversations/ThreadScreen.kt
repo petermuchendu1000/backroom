@@ -1,0 +1,172 @@
+package com.ongero.app.ui.screens.conversations
+
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.Send
+import androidx.compose.material.icons.outlined.AddPhotoAlternate
+import androidx.compose.material.icons.outlined.Call
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Text
+import androidx.compose.material3.TopAppBar
+import androidx.compose.runtime.Composable
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.dp
+import com.ongero.app.data.api.ConversationListRules.State
+import com.ongero.app.data.api.ThreadCopy
+import com.ongero.app.data.api.ThreadRules
+import com.ongero.app.data.network.ChatMessage
+import com.ongero.app.ui.screens.call.MessageBubble
+
+/**
+ * One conversation, outside a call.
+ *
+ * Takes a state and callbacks and nothing else, for the same reason
+ * [ConversationListScreen] does: every judgement is made by [ThreadRules] before it
+ * arrives, so this file has nothing left to get wrong and the decisions stay testable on
+ * the JVM.
+ *
+ * It honours the promise the list screen makes about a closed conversation — "the row
+ * still opens; what it opens is a read-only view, which is the screen's job to honour"
+ * — by asking [ThreadRules.composer] rather than by checking the state itself.
+ *
+ * WHAT THIS SCREEN DOES NOT DECIDE: where the messages came from. The transcript is
+ * passed in. Today a call's transcript lives in memory for the length of the call
+ * (CallManager.clearChat) and D6's pending-keep file is deleted on the keep decision, so
+ * a kept conversation opened later has no history to show yet. That is a storage
+ * question with a retention promise attached, and it is answered behind this screen
+ * rather than inside it.
+ */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun ThreadScreen(
+    peerLabel: String,
+    state: State,
+    messages: List<ChatMessage>,
+    draft: String,
+    onDraftChange: (String) -> Unit,
+    onSend: () -> Unit,
+    onRetry: (ChatMessage) -> Unit = {},
+    onAttach: () -> Unit = {},
+    onCall: () -> Unit = {},
+    onBack: () -> Unit = {},
+) {
+    val composer = ThreadRules.composer(state)
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(MaterialTheme.colorScheme.background),
+    ) {
+        TopAppBar(
+            title = { Text(peerLabel, fontWeight = FontWeight.SemiBold) },
+            navigationIcon = {
+                IconButton(onClick = onBack) {
+                    Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = ThreadCopy.BACK)
+                }
+            },
+            actions = {
+                // Absent, not disabled, on a thread that cannot be called. A greyed-out
+                // call button on a conversation someone has left invites a tap that can
+                // only ever refuse, and reads as the other person being unavailable
+                // right now rather than gone.
+                if (ThreadRules.canCall(state)) {
+                    IconButton(onClick = onCall) {
+                        Icon(Icons.Outlined.Call, contentDescription = ThreadCopy.CALL)
+                    }
+                }
+            },
+        )
+
+        Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
+            LazyColumn(
+                modifier = Modifier.fillMaxSize(),
+                // The transcript grows UP from the composer, as a conversation does.
+                // Same choice as the in-call view, for the reason recorded there.
+                reverseLayout = true,
+                contentPadding = androidx.compose.foundation.layout.PaddingValues(
+                    horizontal = 16.dp,
+                    vertical = 12.dp,
+                ),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                // reverseLayout draws the first item at the bottom, so the newest
+                // message must come first in the list handed to it.
+                items(messages.asReversed(), key = { it.id }) { message ->
+                    MessageBubble(message) { onRetry(message) }
+                }
+            }
+        }
+
+        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+
+        when (composer) {
+            is ThreadRules.Composer.Enabled -> ComposerRow(
+                draft = draft,
+                onDraftChange = onDraftChange,
+                onSend = onSend,
+                onAttach = onAttach,
+            )
+
+            is ThreadRules.Composer.Disabled -> Text(
+                composer.notice,
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                textAlign = TextAlign.Center,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 24.dp, vertical = 18.dp),
+            )
+        }
+    }
+}
+
+@Composable
+private fun ComposerRow(
+    draft: String,
+    onDraftChange: (String) -> Unit,
+    onSend: () -> Unit,
+    onAttach: () -> Unit,
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.Bottom,
+    ) {
+        IconButton(onClick = onAttach) {
+            Icon(Icons.Outlined.AddPhotoAlternate, contentDescription = ThreadCopy.ATTACH)
+        }
+        Spacer(Modifier.size(4.dp))
+        OutlinedTextField(
+            value = draft,
+            onValueChange = onDraftChange,
+            placeholder = { Text(ThreadCopy.COMPOSER_PLACEHOLDER) },
+            modifier = Modifier.weight(1f).heightIn(max = 160.dp),
+        )
+        Spacer(Modifier.size(4.dp))
+        // Sending nothing is not a thing the person can mean, and an enabled send on an
+        // empty box produces an empty bubble the server then refuses.
+        IconButton(onClick = onSend, enabled = draft.isNotBlank()) {
+            Icon(Icons.AutoMirrored.Filled.Send, contentDescription = ThreadCopy.SEND)
+        }
+    }
+}
