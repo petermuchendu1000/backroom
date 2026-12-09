@@ -375,7 +375,10 @@ domain.
 >
 > What it guarantees: each file is applied exactly once in filename order and recorded
 > in a `schema_migrations` ledger; a migration and its ledger row commit together, so a
-> crash cannot leave one without the other; a file edited after it was applied **stops
+> crash cannot leave one without the other — which is why a file carrying its own
+> `BEGIN`/`COMMIT` is **refused**, before anything is applied and before the runner even
+> connects: that `COMMIT` would close the wrapper and leave the ledger row to be written
+> separately, which is how a migration becomes applied-but-unrecorded; a file edited after it was applied **stops
 > the deploy** rather than letting two environments drift apart; and a database that the
 > old `initdb.d` path already built is *adopted* rather than re-run (`001_init.sql` is
 > not re-runnable — its `CREATE TYPE` statements are unguarded).
@@ -385,11 +388,21 @@ domain.
 > one transaction, so give the file a first line of `-- migrate: no-transaction` and make
 > it idempotent.
 >
-> To run it on its own, without restarting anything else:
+> To run it on its own, leaving every other container alone:
 >
 > ```bash
-> docker compose -f docker-compose.yml -f docker-compose.prod.yml up migrate
+> docker compose -f docker-compose.yml -f docker-compose.prod.yml up --no-deps --no-recreate migrate
 > ```
+>
+> Both flags are load-bearing, and a bare `up migrate` is **not** safe. `migrate`
+> declares `depends_on: postgres`, so Compose evaluates that service too — and if its
+> definition has drifted from the running container, Compose **recreates your database**
+> as a side effect of running a migration. That drift is not hypothetical: removing the
+> `initdb.d` mounts changed the postgres service, so the first deploy after that change
+> would have restarted Postgres to apply a migration. `--no-recreate` forbids recreating
+> anything that already exists; `--no-deps` stops Compose touching postgres at all.
+> Readiness is already handled without Compose's help — `migrate.sh` polls `SELECT 1` for
+> 60 seconds and dies with a redacted connection string rather than hanging.
 
 ## Step 10 — Verify
 
@@ -495,27 +508,83 @@ Caddy's access logs are in the `caddy_data` volume at `/data/access-api.log` and
 
 ### Deploying an update
 
+A bare `up -d` is the wrong shape for this stack. It applies every outstanding migration
+**and** recreates every container whose service definition has drifted — Postgres and
+Redis included — in one step, with one failure mode covering all of it. Worse, `rest-api`
+depends on `migrate` completing successfully, so a refused migration leaves the API
+**down** rather than still serving the old version.
+
+Do it in stages instead, so each failure is cheap and reversible. Substitute your
+`POSTGRES_USER`/`POSTGRES_DB` from `.env` if they are not both `ongero`.
+
 ```bash
 cd /opt/ongero
+
+# 1. Back up BOTH datastores. Redis is not incidental: blocks live there, not in the
+#    (unused) blocks table, so a Postgres dump alone protects none of them.
+mkdir -p /root/ongero-backups
+docker exec ongero-postgres pg_dump -U ongero -d ongero -Fc -f /tmp/pre.dump
+docker cp ongero-postgres:/tmp/pre.dump /root/ongero-backups/pre.dump
+docker cp ongero-redis:/data/dump.rdb /root/ongero-backups/redis-pre-lastsave.rdb
+docker exec ongero-redis redis-cli SAVE
+docker cp ongero-redis:/data/dump.rdb /root/ongero-backups/redis-pre-current.rdb
+
+# 2. Prove the dump is restorable. --list only reads the table of contents, so a dump
+#    with a corrupt data member lists perfectly; the second command decodes every block.
+docker run --rm -v /root/ongero-backups:/b:ro postgres:15-alpine pg_restore --list /b/pre.dump
+docker run --rm -v /root/ongero-backups:/b:ro postgres:15-alpine pg_restore -f /tmp/x /b/pre.dump
+
+# 3. Name the images that are serving NOW, or there is nothing to roll back to.
+#    Under the containerd image store an untagged image is not addressable at all: once
+#    a tag moves, the old image survives only as its running container's snapshot, and
+#    `docker tag <id>` fails with "No such image". Capture it with commit instead.
+docker tag "$(docker inspect -f '{{.Image}}' ongero-api)" ongero-rest-api:rollback-serving
+docker commit --no-pause ongero-ws-signaling ongero-ws-signaling:rollback-serving
+
+# 4. Code onto the box.
 git pull
-docker compose -f docker-compose.yml -f docker-compose.prod.yml build
-docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d
+
+# 5. Migrations ALONE, while the current API keeps serving. A refusal now costs nothing.
+docker compose -f docker-compose.yml -f docker-compose.prod.yml up --no-deps --no-recreate migrate
+
+# 6. Build, then swap the two services together. ws-signaling must come up WITH OR
+#    BEFORE rest-api: rest-api writes deleted-account tombstones that only the newer
+#    ws-signaling reads, and until it does, a deleted account could still be matched.
+docker compose -f docker-compose.yml -f docker-compose.prod.yml build rest-api ws-signaling
+docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d --no-deps rest-api ws-signaling
+
+# 7. Only now anything else whose definition changed, one service at a time, e.g.
+#    `up -d --no-deps redis`. Recreating redis runs the one-time RDB-to-AOF conversion,
+#    and while it is down ws-signaling refuses every WebSocket upgrade — it fails closed
+#    on the tombstone check, by design.
+
 ./deploy/verify.sh
 ```
 
 ### Rolling back
 
+Code only, and no rebuild, provided step 3 was done:
+
 ```bash
 cd /opt/ongero
-git log --oneline -10
-git checkout <previous-commit>
-docker compose -f docker-compose.yml -f docker-compose.prod.yml build
-docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d
+docker tag ongero-rest-api:rollback-serving ongero-rest-api:latest
+docker tag ongero-ws-signaling:rollback-serving ongero-ws-signaling:latest
+docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d --no-deps --force-recreate rest-api ws-signaling
 ./deploy/verify.sh
 ```
 
+Rebuilding from an older commit is the fallback, but it does **not** reproduce the bytes
+that were serving: `backend/rest-api/Dockerfile` and `backend/ws-signaling/Dockerfile`
+both build `FROM` floating tags (`node:20-alpine`, `golang:1.21-alpine`, `alpine:latest`),
+so a rebuild picks up whatever those resolve to today. That is the whole reason step 3
+tags the running images rather than trusting git.
+
 Code rolls back cleanly. **A database migration does not** — plan those separately and
-take a backup first.
+take a backup first. The old images do run against a newer schema as long as the
+migrations were additive or relaxing, which 004–009 were. One that *tightens* a
+constraint is the exception: `010` made `users.device_id` unique, and the older image has
+no handler for the resulting `23505`, so a duplicate signup returns a 500 where the newer
+code returns a clean error.
 
 ### Backups
 

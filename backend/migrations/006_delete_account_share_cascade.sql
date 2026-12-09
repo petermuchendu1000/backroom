@@ -77,7 +77,11 @@
 -- correction lives here, and a reader navigating by 004's forward reference should land
 -- on this note rather than go looking for conversation DDL that does not exist.
 
-BEGIN;
+-- No BEGIN/COMMIT in this file: deploy/migrate.sh wraps each migration and its ledger
+-- row in ONE transaction (:192-198). A file that commits its own work closes that
+-- transaction early and the ledger INSERT lands outside it, which is how a migration
+-- becomes applied-but-unrecorded. The runner refuses transaction control unless the
+-- file opts out of the wrapper with the marker documented at deploy/migrate.sh:173-179.
 
 ALTER TABLE calls DROP CONSTRAINT calls_share_id_fkey;
 ALTER TABLE calls ADD  CONSTRAINT calls_share_id_fkey
@@ -86,5 +90,3 @@ ALTER TABLE calls ADD  CONSTRAINT calls_share_id_fkey
 COMMENT ON COLUMN calls.share_id IS
     'The share this call came from, or NULL once that share is gone. Nulled rather than '
     'blocking when the sharer deletes their account: see 006_delete_account_share_cascade.sql.';
-
-COMMIT;

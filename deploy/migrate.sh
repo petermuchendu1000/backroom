@@ -29,6 +29,14 @@
 #   * Nothing is half-applied. Proven by deploy/test-migrations.sh, which opens
 #     with a red control showing the naive path (psql -f, no ON_ERROR_STOP)
 #     exits 0 while leaving the database half-migrated.
+#   * A migration carrying its own BEGIN/COMMIT is REFUSED, before anything is
+#     applied, unless it declares no-transaction. Its COMMIT would close the
+#     wrapper this script opens, so the ledger row would be written in a separate
+#     transaction — and a failure after that point leaves the migration APPLIED
+#     AND UNRECORDED while the message below cheerfully says the opposite.
+#     Measured: a file of `BEGIN; CREATE TABLE t; COMMIT; SELECT 1/0;` left the
+#     table in place, wrote no ledger row, and printed "the database is unchanged
+#     by it ... nothing needs undoing".
 #
 # WHAT IT DOES NOT DO
 #
@@ -203,9 +211,6 @@ apply() {
 # ---------------------------------------------------------------------- main
 [ -d "$MIGRATIONS_DIR" ] || die "no migrations directory at $MIGRATIONS_DIR"
 
-wait_for_server
-ensure_ledger
-
 applied=0
 adopted=0
 skipped=0
@@ -241,7 +246,42 @@ for path in "$MIGRATIONS_DIR"/*.sql; do
       depend on the rest of the name and on the locale. Renumber one of them." ;;
   esac
   seen_prefixes="$seen_prefixes $pfx"
+
+  # A migration must not manage its own transaction, because apply() already pipes the
+  # file AND its ledger INSERT into one psql --single-transaction. A bare COMMIT in the
+  # file commits that wrapper early; the ledger row then goes in on its own, and the
+  # advisory lock taken with pg_advisory_xact_lock is released before the file finishes.
+  #
+  # Checked here rather than in apply() so it fails on the whole directory up front —
+  # but note apply() is only reached for files absent from the ledger, so a check there
+  # would have passed silently on any database that already had such a file.
+  #
+  # A file that genuinely must run outside a transaction declares no-transaction (see
+  # apply()) and is exempt: there is then no wrapper for its COMMIT to close.
+  #
+  # The pattern deliberately requires the semicolon, so PL/pgSQL block syntax is not
+  # caught: `DO $$ BEGIN ... END $$;` has no `BEGIN;`, and `END IF;` / `END $$;` do not
+  # match either. `END;` as a COMMIT synonym is NOT listed, precisely because a nested
+  # PL/pgSQL block legitimately ends with it.
+  if ! grep -q '^-- *migrate: *no-transaction' "$path"; then
+    if grep -q -i -E '^[[:space:]]*(BEGIN|COMMIT|ROLLBACK|START[[:space:]]+TRANSACTION)[[:space:]]*;' "$path"; then
+      die "'$b' carries its own transaction control (BEGIN/COMMIT/ROLLBACK).
+      This script already wraps each migration and its ledger row in ONE transaction, so
+      a COMMIT in the file closes that wrapper early and the ledger row is written
+      separately. A failure after that point leaves the file applied and UNRECORDED.
+      Remove the BEGIN/COMMIT — the wrapper gives you the same atomicity.
+      If the file truly cannot run inside a transaction, say so on its own line at the
+      top and make the file idempotent; apply() documents what that costs."
+    fi
+  fi
 done
+
+# Only now connect. Everything above is a property of the directory, so a badly named
+# file, a duplicate number or a migration carrying its own transaction control is refused
+# without opening a connection or creating the ledger table. A runner that rejects a
+# directory should not have written to the database first.
+wait_for_server
+ensure_ledger
 
 # The shell sorts a glob itself, under LC_ALL=C as set at the top of the file.
 # Belt and braces: the prefix check above already makes the order unambiguous.

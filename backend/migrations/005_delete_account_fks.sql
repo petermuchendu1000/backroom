@@ -46,7 +46,11 @@
 -- deletion in anonymised form. The privacy page's "Deleting your account" section must
 -- say so before this ships.
 
-BEGIN;
+-- No BEGIN/COMMIT in this file: deploy/migrate.sh wraps each migration and its ledger
+-- row in ONE transaction (:192-198). A file that commits its own work closes that
+-- transaction early and the ledger INSERT lands outside it, which is how a migration
+-- becomes applied-but-unrecorded. The runner refuses transaction control unless the
+-- file opts out of the wrapper with the marker documented at deploy/migrate.sh:173-179.
 
 -- The tombstone. A real users row, because a foreign key must point at one.
 --
@@ -108,5 +112,3 @@ ALTER TABLE audit_logs ADD  CONSTRAINT audit_logs_user_id_fkey
 ALTER TABLE shares DROP CONSTRAINT shares_matched_listener_id_fkey;
 ALTER TABLE shares ADD  CONSTRAINT shares_matched_listener_id_fkey
     FOREIGN KEY (matched_listener_id) REFERENCES users(id) ON DELETE SET NULL;
-
-COMMIT;

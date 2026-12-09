@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"log"
 	"net/http"
+	"time"
 
 	"github.com/gorilla/websocket"
 	"github.com/ongero/ws-signaling/internal/auth"
@@ -135,10 +136,14 @@ func HealthHandler(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
 
+	// A health response whose timestamp is the empty string is indistinguishable from a
+	// cached or replayed one: it tells a reader nothing about WHEN the service answered.
+	// rest-api's /api/v1/health already returns a real instant, and deploy/verify.sh
+	// reads both, so the two should be comparable.
 	response := map[string]interface{}{
 		"status":    "ok",
 		"service":   "ws-signaling",
-		"timestamp": "",
+		"timestamp": time.Now().UTC().Format(time.RFC3339),
 	}
 
 	json.NewEncoder(w).Encode(response)

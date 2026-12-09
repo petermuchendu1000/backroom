@@ -26,7 +26,11 @@
 -- constrain, and so the intent is readable without knowing that rule. The nil-UUID
 -- tombstone row from 005 has no device_id and is unaffected.
 
-BEGIN;
+-- No BEGIN/COMMIT in this file: deploy/migrate.sh wraps each migration and its ledger
+-- row in ONE transaction (:192-198). A file that commits its own work closes that
+-- transaction early and the ledger INSERT lands outside it, which is how a migration
+-- becomes applied-but-unrecorded. The runner refuses transaction control unless the
+-- file opts out of the wrapper with the marker documented at deploy/migrate.sh:173-179.
 
 -- FAIL LOUDLY RATHER THAN MERGE. If a deployed database already has two accounts
 -- sharing a device id, CREATE UNIQUE INDEX would abort with a message naming one
@@ -74,5 +78,3 @@ COMMENT ON COLUMN users.device_id IS
     '010_device_id_unique.sql it is UNIQUE, so one phone resolves to exactly one '
     'account rather than arbitrarily to one of several. Survives for the life of the '
     'account and is removed with it.';
-
-COMMIT;

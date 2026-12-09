@@ -353,6 +353,70 @@ check "and the migration it belongs to was rolled back with it" "f" \
 dropdb_ "$db"
 
 # =====================================================================
+head_ "7b. A migration may not carry its own transaction control"
+# =====================================================================
+# 7a proves the ledger row and the migration body share a transaction — but its probe
+# is a bare CREATE TABLE. It never exercised the one shape that BREAKS the guarantee,
+# so it passed while THREE SHIPPED migrations violated it: 005, 006 and 010 each
+# carried BEGIN; ... COMMIT;.
+#
+# MEASURED on the unguarded runner, PostgreSQL 15.20, with a probe file of
+# `BEGIN; CREATE TABLE early_commit_probe (i int); COMMIT; SELECT 1 / 0;`:
+#
+#   [migrate] FATAL: ... failed and was rolled back. The database is unchanged by it
+#             and the ledger has no row for it ... nothing needs undoing.
+#   \dt    -> early_commit_probe    (it survived)
+#   ledger -> 0 rows
+#
+# Every clause of that message was false, and the re-run it invites would die on
+# CREATE TABLE ... already exists. The file's COMMIT closed the wrapper psql had
+# opened, so the appended ledger INSERT ran in autocommit and the advisory lock taken
+# with pg_advisory_xact_lock was released before the file finished.
+#
+# Asserted as BEHAVIOUR rather than as a list of known-bad filenames. Three earlier
+# guards in this project were each written as a name enumeration and each turned out
+# blind to the thing it was meant to catch; 7a was the fourth.
+db=$(newdb)
+mkdir -p "$WORK/m7b"
+cat > "$WORK/m7b/${PROBE}_early_commit.sql" <<'SQL'
+BEGIN;
+CREATE TABLE early_commit_probe (i int);
+COMMIT;
+SELECT 1 / 0;
+SQL
+run_migrate "$db" "$WORK/m7b"
+if [ "$RC" -ne 0 ]; then ok "a migration carrying BEGIN/COMMIT is refused (exit $RC)"; else no "a migration carrying BEGIN/COMMIT was accepted"; fi
+contains "and the refusal says what is wrong with it" "carries its own transaction control" "$OUT"
+check "it refused before opening a connection: no ledger table" "f" \
+  "$(psql -tAc "SELECT to_regclass('public.schema_migrations') IS NOT NULL" -d "$db")"
+check "and the early-committed table was never created" "f" \
+  "$(psql -tAc "SELECT to_regclass('public.early_commit_probe') IS NOT NULL" -d "$db")"
+
+# The escape hatch has to keep working, or a migration that genuinely cannot run
+# inside a transaction would have no way to ship. Same file, one declaration added.
+{ printf -- '-- migrate: no-transaction\n'; cat "$WORK/m7b/${PROBE}_early_commit.sql"; } \
+  > "$WORK/m7b/declared.tmp"
+mv "$WORK/m7b/declared.tmp" "$WORK/m7b/${PROBE}_early_commit.sql"
+run_migrate "$db" "$WORK/m7b"
+absent "a file declaring no-transaction is not caught by the guard" "carries its own transaction control" "$OUT"
+contains "it takes the no-transaction path instead" "no-transaction: declared by the file" "$OUT"
+contains "and ITS failure admits the database may be partly changed" "may be partly changed by it" "$OUT"
+dropdb_ "$db"
+
+# Regression over the real directory, by scanning it rather than naming files, so a
+# migration added tomorrow is covered on the day it lands rather than the day someone
+# remembers to extend a list.
+txctl_bad=""
+for _f in $REAL_FILES; do
+  _p="$REAL_MIGRATIONS/$_f"
+  if grep -q '^-- *migrate: *no-transaction' "$_p"; then continue; fi
+  if grep -q -i -E '^[[:space:]]*(BEGIN|COMMIT|ROLLBACK|START[[:space:]]+TRANSACTION)[[:space:]]*;' "$_p"; then
+    txctl_bad="$txctl_bad $_f"
+  fi
+done
+check "no shipped migration carries unmarked transaction control" "" "$txctl_bad"
+
+# =====================================================================
 head_ "8. ALTER TYPE ... ADD VALUE and its use in one migration"
 # =====================================================================
 # PostgreSQL refuses to use a new enum value in the transaction that added it.
@@ -414,8 +478,14 @@ run_migrate "$db" "$WORK/m9a"
 if [ "$RC" -ne 0 ]; then ok "an unnumbered migration is refused (exit $RC)"; else no "an unnumbered migration was accepted"; fi
 contains "names the offending file" "later.sql" "$OUT"
 contains "says where order must live" "Order has to live in the filename" "$OUT"
-check "nothing was applied — it refuses before touching the database" "f" \
-  "$(psql -tAc "SELECT to_regclass('public.schema_migrations') IS NOT NULL AND EXISTS(SELECT 1 FROM schema_migrations)" -d "$db")"
+# Stronger than this used to be, and deliberately. The old form allowed the ledger
+# table to EXIST as long as it held no rows, because ensure_ledger ran before the
+# directory was validated. The runner now validates the directory first and connects
+# afterwards, so a refused directory leaves no ledger table at all. The old assertion
+# could not even be evaluated against that: EXISTS(SELECT 1 FROM schema_migrations)
+# fails to plan when the table is absent, so psql returned nothing instead of 'f'.
+check "nothing was applied — it refuses before opening a connection" "f" \
+  "$(psql -tAc "SELECT to_regclass('public.schema_migrations') IS NOT NULL" -d "$db")"
 rm "$WORK/m9a/later.sql"
 
 cp "$WORK/m9a/003_payment_gateways.sql" "$WORK/m9a/003_duplicate_number.sql"
