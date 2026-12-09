@@ -120,4 +120,46 @@ object ConversationListRules {
      * here means the person is not invited to type a message that cannot be sent.
      */
     fun canSend(state: State): Boolean = state == State.KEPT
+
+    /**
+     * What a failed load says, and whether it may offer a retry.
+     *
+     * The retry question is the point. [ApiFailure.CLIENT] and [ApiFailure.UNAUTHORIZED]
+     * mean the request itself was refused, so repeating it unchanged cannot work — and a
+     * "Try again" button that can only fail again is the same defect D8 names for a
+     * refused photo: a lie with a button on it.
+     */
+    data class Failure(val message: String, val canRetry: Boolean)
+
+    // Exhaustive and without an `else`, so a failure kind added to ApiFailure later is a
+    // compile error here rather than silently inheriting someone else's sentence.
+    fun failure(failure: ApiFailure): Failure = when (failure) {
+        ApiFailure.NETWORK -> Failure(
+            "You appear to be offline. This will load when you are connected again.",
+            canRetry = true,
+        )
+
+        ApiFailure.SERVER -> Failure(
+            "Ongero could not answer just now. This is not something you did.",
+            canRetry = true,
+        )
+
+        ApiFailure.UNAUTHORIZED -> Failure(
+            "This device needs to sign in again before your conversations can load.",
+            canRetry = false,
+        )
+
+        ApiFailure.CLIENT -> Failure(
+            "Ongero could not accept that request. Updating the app may help.",
+            canRetry = false,
+        )
+
+        // A 2xx whose body would not parse. The server is answering and the token is
+        // fine, so neither of the sentences above fits: asking again gets the same
+        // reply, which is why this does not offer a retry either.
+        ApiFailure.MALFORMED -> Failure(
+            "This version of the app could not make sense of the reply. Updating may help.",
+            canRetry = false,
+        )
+    }
 }

@@ -74,7 +74,13 @@ object ConversationListCopy {
 /** Everything the screen needs, with no API type in it, so it renders anywhere. */
 sealed interface ConversationListState {
     data object Loading : ConversationListState
-    data class Failed(val message: String) : ConversationListState
+    /**
+     * [canRetry] is false when repeating the request unchanged cannot work — a 4xx or a
+     * rejected token. The button is then absent rather than disabled, for the reason
+     * ConversationListRules.failure gives: an action that can only fail again is worse
+     * than no action. Defaulted so a caller that has not decided still renders.
+     */
+    data class Failed(val message: String, val canRetry: Boolean = true) : ConversationListState
     data class Ready(val rows: List<ConversationItem>) : ConversationListState
 }
 
@@ -143,8 +149,10 @@ fun ConversationListScreen(
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         textAlign = TextAlign.Center,
                     )
-                    Spacer(Modifier.height(20.dp))
-                    OutlinedButton(onClick = onRetry) { Text(ConversationListCopy.RETRY) }
+                    if (state.canRetry) {
+                        Spacer(Modifier.height(20.dp))
+                        OutlinedButton(onClick = onRetry) { Text(ConversationListCopy.RETRY) }
+                    }
                 }
 
             is ConversationListState.Ready ->
