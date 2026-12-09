@@ -51,6 +51,15 @@ data class ChatMessage(
      * did not carry it and tapping again is worth something.
      */
     val refusedReason: String? = null,
+    /**
+     * The server's id for a photo attached to this message, or null for words alone.
+     *
+     * NOT a url and NOT a file path. MediaApi.urlFor turns it into an authenticated
+     * url, and that needs a conversation id and a bearer token which a message does not
+     * carry and should not: a bubble that held a url would hold a credential-shaped
+     * thing in a list that gets logged, copied and passed to previews.
+     */
+    val mediaId: String? = null,
 ) {
     init {
         // The fourth state is meaningless and this is where it stops being
@@ -59,6 +68,14 @@ data class ChatMessage(
         // to pick a winner silently.
         require(!(delivered && refusedReason != null)) {
             "a delivered message cannot also carry a refusal: $refusedReason"
+        }
+
+        // Mirrors the CHECK in 007_chat_threads.sql: a row must carry a non-empty body
+        // or a media id. An empty message is not a message — it renders as a blank
+        // bubble nobody can delete — and the server would refuse it anyway, so refusing
+        // here turns a round trip into a crash at the point the mistake was made.
+        require(text.isNotBlank() || mediaId != null) {
+            "a message must carry words or a photo, and this carries neither"
         }
     }
 

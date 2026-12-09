@@ -66,6 +66,15 @@ fun ThreadScreen(
     onSend: () -> Unit,
     onRetry: (ChatMessage) -> Unit = {},
     onBack: () -> Unit = {},
+    /**
+     * Turns a mediaId into something loadable, or null when this screen cannot.
+     *
+     * Passed through to the bubble rather than resolved here: the url is authenticated,
+     * so only a host holding the conversation id and a token can build one. Defaults to
+     * null so previews and screenshots render the placeholder instead of reaching for a
+     * network they do not have.
+     */
+    imageModelFor: (String) -> Any? = { null },
 ) {
     val composer = ThreadRules.composer(state)
 
@@ -114,7 +123,14 @@ fun ThreadScreen(
                 verticalArrangement = Arrangement.spacedBy(6.dp, Alignment.Bottom),
             ) {
                 items(messages, key = { it.id }) { message ->
-                    MessageBubble(message) { onRetry(message) }
+                    // Named, because onRetry is no longer the last parameter: a photo
+                    // model resolver follows it, and a trailing lambda would silently
+                    // bind to that instead.
+                    MessageBubble(
+                        message = message,
+                        onRetry = { onRetry(message) },
+                        imageModelFor = imageModelFor,
+                    )
                 }
             }
         }

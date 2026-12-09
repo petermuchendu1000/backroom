@@ -41,12 +41,14 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.ongero.app.data.chat.ChatCodec
+import coil.compose.AsyncImage
 import com.ongero.app.data.network.CallManager
 import com.ongero.app.data.network.ChatMessage
 import com.ongero.app.data.network.Delivery
@@ -356,11 +358,26 @@ fun QuietCallContent(
     }
 }
 
+/** Stands in for a photo this screen holds but cannot load. */
+private const val PHOTO_PLACEHOLDER = "Photo"
+
 @Composable
 // internal, not private: ThreadScreen renders the same transcript outside a call, and a
 // second bubble would be a second answer to "what does a refused photo look like". D8's
 // distinction between NOT_SENT and REFUSED is drawn here and must be drawn once.
-internal fun MessageBubble(message: ChatMessage, onRetry: () -> Unit) {
+internal fun MessageBubble(
+    message: ChatMessage,
+    onRetry: () -> Unit,
+    /**
+     * Turns a mediaId into something Coil can load, or null when this screen cannot.
+     *
+     * A lambda rather than a url on the message, because the url is AUTHENTICATED:
+     * building it needs a conversation id and a bearer token that only the host has.
+     * Returning null is a real answer — before the token is known, or in a preview —
+     * and renders a labelled placeholder rather than a broken image or a blank bubble.
+     */
+    imageModelFor: (String) -> Any? = { null },
+) {
     val mine = message.fromMe
     // D8: a REFUSED attachment is not retryable. The server looked at the bytes and
     // said no, so the same file will be refused identically, and a tap target here
@@ -401,12 +418,45 @@ internal fun MessageBubble(message: ChatMessage, onRetry: () -> Unit) {
                     )
                     .padding(horizontal = 14.dp, vertical = 10.dp),
             ) {
-                Text(
-                    text = message.text,
-                    style = MaterialTheme.typography.bodyLarge,
-                    color = if (mine) MaterialTheme.colorScheme.onPrimaryContainer
-                    else MaterialTheme.colorScheme.onSurfaceVariant,
-                )
+                Column {
+                    // A photo, when there is one. 007's CHECK allows a message with a
+                    // media id and NO body, so neither half may assume the other is
+                    // present.
+                    message.mediaId?.let { id ->
+                        val model = imageModelFor(id)
+                        if (model == null) {
+                            // Honest rather than broken: we have a photo and cannot
+                            // show it here. A spinner would promise it is coming and a
+                            // broken-image glyph would say it is damaged, and neither
+                            // is what happened.
+                            Text(
+                                text = PHOTO_PLACEHOLDER,
+                                style = MaterialTheme.typography.bodyLarge,
+                                color = if (mine) MaterialTheme.colorScheme.onPrimaryContainer
+                                else MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        } else {
+                            AsyncImage(
+                                model = model,
+                                contentDescription = PHOTO_PLACEHOLDER,
+                                contentScale = ContentScale.Fit,
+                                modifier = Modifier
+                                    .heightIn(max = 220.dp)
+                                    .clip(RoundedCornerShape(10.dp)),
+                            )
+                        }
+                        if (message.text.isNotBlank()) Spacer(Modifier.height(6.dp))
+                    }
+
+                    if (message.text.isNotBlank()) {
+                        Text(
+                            text = message.text,
+                            style = MaterialTheme.typography.bodyLarge,
+                            color = if (mine) MaterialTheme.colorScheme.onPrimaryContainer
+                            else MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
             }
 
             // A message that did not arrive says so. Showing it as sent would let

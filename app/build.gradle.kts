@@ -249,6 +249,18 @@ dependencies {
     // Navigation
     implementation("androidx.navigation:navigation-compose:2.7.6")
 
+    // Image loading, for photos in a conversation.
+    //
+    // Pinned to 2.7.0 rather than 3.x: 3.x is a multiplatform rewrite with a different
+    // artifact coordinate and a different ImageRequest surface, and this app needs one
+    // thing from it — an AsyncImage that can carry an Authorization header, because
+    // MediaApi.urlFor produces an AUTHENTICATED url and an unauthenticated loader would
+    // render every photo as a failure.
+    //
+    // 2.7.0 is the last 2.x, and is built against Compose 1.7 and Kotlin 2.0, which is
+    // what composeBom 2024.09.00 and kotlin 2.0.21 resolve to here.
+    implementation("io.coil-kt:coil-compose:2.7.0")
+
     // WebRTC.
     //
     // This was io.getstream:stream-webrtc-android:1.3.10, chosen — per the comment that

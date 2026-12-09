@@ -1,5 +1,6 @@
 package com.ongero.app.screenshot
 
+import android.graphics.drawable.ColorDrawable
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onRoot
@@ -130,6 +131,49 @@ class ThreadScreenshotTest {
             draft = "",
             onDraftChange = {},
             onSend = {},
+        )
+    }
+
+    /**
+     * A photo bubble in both of its honest states, side by side.
+     *
+     * The loaded one is a local Drawable rather than a url: Robolectric has no network,
+     * and the thing being checked is that the image LAYS OUT inside the bubble — capped
+     * height, clipped corners, words underneath when there are any. The placeholder one
+     * is what a screen that cannot build an authenticated url actually renders, which is
+     * a real state and not a test fixture.
+     */
+    @Test
+    fun photos() = shot("06-thread-photos") {
+        ThreadScreen(
+            peerLabel = "Listener #4812",
+            state = State.KEPT,
+            messages = listOf(
+                ChatMessage(id = 1, text = "Here's the view I told you about.", fromMe = true, atMillis = 0),
+                // Words and a photo together: 007 allows either half to be absent, so
+                // both arrangements have to render.
+                ChatMessage(
+                    id = 2, text = "This one.", fromMe = true, atMillis = 1,
+                    mediaId = "aaaa-loaded",
+                ),
+                // A photo with no words at all.
+                ChatMessage(id = 3, text = "", fromMe = false, atMillis = 2, mediaId = "bbbb-loaded"),
+                // D8 under an image: refused, and carrying no tap target.
+                ChatMessage(
+                    id = 4, text = "", fromMe = true, atMillis = 3,
+                    delivered = false,
+                    refusedReason = "That photo is too large. The limit is 5 MB.",
+                    mediaId = "cccc-refused",
+                ),
+            ),
+            draft = "",
+            onDraftChange = {},
+            onSend = {},
+            imageModelFor = { id ->
+                // A refused photo has no bytes on the server, so the host has nothing
+                // to resolve for it. That asymmetry is the point of the shot.
+                if (id.endsWith("loaded")) ColorDrawable(0xFF4A3F8C.toInt()) else null
+            },
         )
     }
 
