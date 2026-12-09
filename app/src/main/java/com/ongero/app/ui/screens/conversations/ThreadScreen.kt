@@ -101,18 +101,19 @@ fun ThreadScreen(
         Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
             LazyColumn(
                 modifier = Modifier.fillMaxSize(),
-                // The transcript grows UP from the composer, as a conversation does.
-                // Same choice as the in-call view, for the reason recorded there.
-                reverseLayout = true,
                 contentPadding = androidx.compose.foundation.layout.PaddingValues(
                     horizontal = 16.dp,
                     vertical = 12.dp,
                 ),
-                verticalArrangement = Arrangement.spacedBy(6.dp),
+                // Bottom-aligned, copying QuietCallContent rather than inventing a
+                // second mechanism. `reverseLayout = true` was tried here first and
+                // rendered the transcript against the HEADER with a half screen of dead
+                // space above the composer — the exact defect 6122a42 fixed in the
+                // in-call view, reproduced by reaching for a different tool to do the
+                // same job. Caught by looking at the screenshot, not by a test.
+                verticalArrangement = Arrangement.spacedBy(6.dp, Alignment.Bottom),
             ) {
-                // reverseLayout draws the first item at the bottom, so the newest
-                // message must come first in the list handed to it.
-                items(messages.asReversed(), key = { it.id }) { message ->
+                items(messages, key = { it.id }) { message ->
                     MessageBubble(message) { onRetry(message) }
                 }
             }

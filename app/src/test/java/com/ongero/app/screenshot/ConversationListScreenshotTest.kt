@@ -93,6 +93,24 @@ class ConversationListScreenshotTest {
         )
     }
 
+    /**
+     * The same failure, where retrying cannot work.
+     *
+     * Worth looking at NEXT TO 03: the difference is that the button is gone, not
+     * greyed. A 4xx or a rejected token will refuse the identical request again, and an
+     * action that can only fail is worse than no action. Capturing both is how that
+     * stays visible to a reader rather than living only in a boolean.
+     */
+    @Test
+    fun failedWithNoRetry() = shot("03b-conversations-failed-no-retry") {
+        ConversationListScreen(
+            state = ConversationListState.Failed(
+                "This device needs to sign in again before your conversations can load.",
+                canRetry = false,
+            ),
+        )
+    }
+
     @Test
     fun loading() = shot("04-conversations-loading") {
         ConversationListScreen(state = ConversationListState.Loading)
