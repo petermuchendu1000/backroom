@@ -40,6 +40,14 @@ object ThreadCopy {
     const val CALL = "Ask to switch to voice"
 
     const val BACK = "Back"
+
+    /**
+     * The title before the row that names the peer has arrived, and if it never does.
+     *
+     * Deliberately not "Listener" or an id: inventing a label for someone we have not
+     * loaded yet would put a name on the screen that may turn out to be the wrong one.
+     */
+    const val UNNAMED = "Conversation"
 }
 
 /**
@@ -104,4 +112,58 @@ object ThreadRules {
      * new" already has one answer, and a second one here would be free to drift from it.
      */
     fun canAttach(state: State): Boolean = ConversationListRules.canSend(state)
+
+    /**
+     * What a send verdict does to the bubble that was drawn optimistically.
+     *
+     * [SendOutcome.accepted] already decides whether the body reached the server. This
+     * decides the OTHER half, which is the one the person acts on: when it did not,
+     * is tapping again worth anything?
+     *
+     * ChatMessage forbids `delivered = true` with a refusal reason, so every branch
+     * here must produce one or the other and never both.
+     */
+    data class SendResult(val delivered: Boolean, val refusedReason: String?)
+
+    // Exhaustive and without an `else`, so a verdict added to SendVerdict later is a
+    // compile error rather than silently inheriting a neighbour's meaning. UNKNOWN
+    // already exists precisely because a server newer than the app is ordinary.
+    fun afterSend(verdict: SendVerdict): SendResult = when (verdict) {
+        // ALREADY_ACCEPTED counts as sent: the only way to see it for an n we sent is
+        // that an earlier attempt of ours worked and its response was lost.
+        SendVerdict.ACCEPTED, SendVerdict.ALREADY_ACCEPTED ->
+            SendResult(delivered = true, refusedReason = null)
+
+        // The thread is ahead of or behind us. Reseeding from serverSentN and sending
+        // again is exactly what fixes it, so this is the retryable shape: no reason,
+        // which the bubble renders as "Not sent - tap and try again".
+        SendVerdict.OUT_OF_ORDER ->
+            SendResult(delivered = false, refusedReason = null)
+
+        // D8. The server looked at the bytes and said no.
+        SendVerdict.BAD_MEDIA ->
+            SendResult(delivered = false, refusedReason = "That file could not be sent.")
+
+        SendVerdict.NOT_KEPT -> SendResult(
+            delivered = false,
+            refusedReason = "This conversation is not kept yet, so it holds nothing.",
+        )
+
+        SendVerdict.CLOSED -> SendResult(
+            delivered = false,
+            refusedReason = "This conversation has ended.",
+        )
+
+        SendVerdict.NOT_A_MEMBER -> SendResult(
+            delivered = false,
+            refusedReason = "This is not your conversation.",
+        )
+
+        // Never success, and not retryable either: repeating the same call against the
+        // same server returns the same verdict this build still will not understand.
+        SendVerdict.UNKNOWN -> SendResult(
+            delivered = false,
+            refusedReason = "This version of the app could not send that.",
+        )
+    }
 }

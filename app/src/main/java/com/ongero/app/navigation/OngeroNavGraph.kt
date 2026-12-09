@@ -9,10 +9,24 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.runtime.rememberCoroutineScope
 import com.ongero.app.data.api.ApiClient
+import com.ongero.app.data.api.ApiResult
+import com.ongero.app.data.api.ConversationListRules
+import com.ongero.app.data.api.ConversationsApi
 import com.ongero.app.data.api.SessionManager
 import com.ongero.app.data.api.SharedPrefsTokenStore
+import com.ongero.app.data.api.ThreadCopy
+import com.ongero.app.data.api.ThreadRules
 import com.ongero.app.data.api.UsersApi
+import com.ongero.app.data.network.ChatMessage
+import com.ongero.app.ui.screens.conversations.ConversationItem
+import com.ongero.app.ui.screens.conversations.ConversationListMapper
+import com.ongero.app.ui.screens.conversations.ConversationListScreen
+import com.ongero.app.ui.screens.conversations.ConversationListState
+import com.ongero.app.ui.screens.conversations.ThreadScreen
+import java.time.LocalDate
+import kotlinx.coroutines.launch
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.navigation.NavHostController
 import androidx.navigation.NavType
@@ -150,6 +164,9 @@ fun OngeroNavGraph(
                 },
                 onSetBoundaries = {
                     navController.navigate(Screen.Boundaries.route)
+                },
+                onConversationsClick = {
+                    navController.navigate(Screen.Conversations.route)
                 },
                 onSettingsClick = {
                     navController.navigate(Screen.Settings.route)
@@ -438,6 +455,161 @@ fun OngeroNavGraph(
                         popUpTo(Screen.Home.route) { inclusive = true }
                     }
                 }
+            )
+        }
+
+        // ============================================
+        // CONVERSATIONS
+        // ============================================
+        //
+        // Until these two blocks existed, ConversationListScreen was reachable only from
+        // its own screenshot test: nothing in this file mentioned it, so a kept
+        // conversation had nowhere to be opened from.
+
+        composable(Screen.Conversations.route) {
+            // Built here for the reason given on the Settings route: this codebase has
+            // no DI container and constructs the pair at the point of use.
+            val listContext = LocalContext.current
+            val listDeps = remember(listContext) {
+                val api = ApiClient()
+                val session = SessionManager(api, SharedPrefsTokenStore(listContext))
+                session to ConversationsApi(api, session)
+            }
+            var listState by remember {
+                mutableStateOf<ConversationListState>(ConversationListState.Loading)
+            }
+            // Bumped by the retry button. Keyed into the effect so a retry re-runs the
+            // load instead of needing a second code path that could drift from the first.
+            var reloads by remember { mutableStateOf(0) }
+
+            LaunchedEffect(reloads) {
+                listState = ConversationListMapper.toState(
+                    result = listDeps.second.list(),
+                    myUserId = listDeps.first.serverUserId,
+                    today = LocalDate.now(),
+                )
+            }
+
+            ConversationListScreen(
+                state = listState,
+                onBack = { navController.popBackStack() },
+                onOpen = { row -> navController.navigate(Screen.Thread.createRoute(row.id)) },
+                onRetry = {
+                    listState = ConversationListState.Loading
+                    reloads++
+                },
+            )
+        }
+
+        composable(
+            route = Screen.Thread.route,
+            arguments = listOf(navArgument("conversationId") { type = NavType.StringType }),
+        ) { backStackEntry ->
+            val conversationId = backStackEntry.arguments?.getString("conversationId") ?: ""
+            val threadContext = LocalContext.current
+            val threadDeps = remember(threadContext) {
+                val api = ApiClient()
+                val session = SessionManager(api, SharedPrefsTokenStore(threadContext))
+                session to ConversationsApi(api, session)
+            }
+            val scope = rememberCoroutineScope()
+
+            // The row carries both the label and the state, and it is fetched rather
+            // than passed through the route: someone can leave while this screen is
+            // open, and a state baked into a URL would outlive the conversation it
+            // describes. Null until it arrives, which renders as UNKNOWN — no composer,
+            // which is the right way to be wrong while loading.
+            var item by remember { mutableStateOf<ConversationItem?>(null) }
+            var nextN by remember { mutableStateOf(1L) }
+            var messages by remember { mutableStateOf(emptyList<ChatMessage>()) }
+            var draft by remember { mutableStateOf("") }
+
+            LaunchedEffect(conversationId) {
+                when (val loaded = threadDeps.second.list()) {
+                    is ApiResult.Ok -> {
+                        val row = loaded.value.firstOrNull { it.id == conversationId }
+                        item = row?.let {
+                            ConversationListMapper.toItem(
+                                it, threadDeps.first.serverUserId, LocalDate.now(),
+                            )
+                        }
+                        // The server's own counter, so the first send is sent_n + 1
+                        // rather than a guess that earns OUT_OF_ORDER.
+                        nextN = (row?.mySentN ?: 0L) + 1
+                    }
+
+                    is ApiResult.Err -> Unit
+                }
+            }
+
+            // One send path, used by both the composer and a retry tap, so the two
+            // cannot drift. The bubble is drawn undelivered FIRST and corrected by the
+            // verdict: drawing it as sent and downgrading later would show a delivered
+            // message that never arrived.
+            val sendText: (Long, String) -> Unit = { n, body ->
+                scope.launch {
+                    when (val sent = threadDeps.second.send(conversationId, n, body)) {
+                        is ApiResult.Ok -> {
+                            val outcome = ThreadRules.afterSend(sent.value.verdict)
+                            messages = messages.map { existing ->
+                                if (existing.id == n) {
+                                    existing.copy(
+                                        delivered = outcome.delivered,
+                                        refusedReason = outcome.refusedReason,
+                                    )
+                                } else {
+                                    existing
+                                }
+                            }
+                            // Reseed from the server rather than incrementing blindly.
+                            // SendOutcome.serverSentN exists precisely so an
+                            // out_of_order does not wedge the thread.
+                            nextN = if (outcome.delivered) n + 1 else sent.value.serverSentN + 1
+                        }
+
+                        // The transport failed. The bubble is already undelivered with
+                        // no reason, which is what renders "Not sent - tap and try
+                        // again", so there is nothing to change.
+                        is ApiResult.Err -> Unit
+                    }
+                }
+            }
+
+            ThreadScreen(
+                peerLabel = item?.peerLabel ?: ThreadCopy.UNNAMED,
+                state = item?.state ?: ConversationListRules.State.UNKNOWN,
+                messages = messages,
+                draft = draft,
+                onDraftChange = { draft = it },
+                onSend = {
+                    val body = draft.trim()
+                    if (body.isNotEmpty()) {
+                        val n = nextN
+                        messages = messages + ChatMessage(
+                            id = n,
+                            text = body,
+                            fromMe = true,
+                            atMillis = System.currentTimeMillis(),
+                            delivered = false,
+                        )
+                        draft = ""
+                        sendText(n, body)
+                    }
+                },
+                onRetry = { message ->
+                    // A retry re-sends the same words under the CURRENT counter, not the
+                    // one that failed: the thread may have moved on while it sat there.
+                    val n = nextN
+                    messages = messages.map {
+                        if (it.id == message.id) {
+                            it.copy(id = n, delivered = false, refusedReason = null)
+                        } else {
+                            it
+                        }
+                    }
+                    sendText(n, message.text)
+                },
+                onBack = { navController.popBackStack() },
             )
         }
 

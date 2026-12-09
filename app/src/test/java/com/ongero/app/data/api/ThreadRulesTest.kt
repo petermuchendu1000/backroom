@@ -4,6 +4,8 @@ import com.ongero.app.data.api.ConversationListRules.State
 import com.ongero.app.data.api.ThreadRules.Composer
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -76,6 +78,77 @@ class ThreadRulesTest {
         assertFalse("a thread that ended cannot be called", ThreadRules.canCall(State.GONE))
         assertFalse("nobody has kept this yet", ThreadRules.canCall(State.PENDING_KEEP))
         assertFalse("fail closed on an unknown state", ThreadRules.canCall(State.UNKNOWN))
+    }
+
+    // ----------------------------------------------------------- send verdicts
+
+    @Test
+    fun `an accepted send marks the bubble sent`() {
+        val result = ThreadRules.afterSend(SendVerdict.ACCEPTED)
+        assertTrue(result.delivered)
+        assertNull(result.refusedReason)
+    }
+
+    @Test
+    fun `a lost response is not a failure`() {
+        // ALREADY_ACCEPTED for an n we sent can only mean an earlier attempt of ours
+        // worked and its answer went missing. Drawing that as "Not sent" would invite
+        // someone to send the same sentence twice.
+        assertTrue(ThreadRules.afterSend(SendVerdict.ALREADY_ACCEPTED).delivered)
+    }
+
+    @Test
+    fun `being out of order is worth trying again`() {
+        // Reseeding from serverSentN and resending is exactly what fixes this, so the
+        // bubble must offer the tap. No reason attached: a reason removes the tap.
+        val result = ThreadRules.afterSend(SendVerdict.OUT_OF_ORDER)
+        assertFalse(result.delivered)
+        assertNull("a reason would take away the retry this verdict needs", result.refusedReason)
+    }
+
+    @Test
+    fun `a refused file is not worth trying again`() {
+        // D8. The server judged the bytes; the same bytes get the same judgement.
+        val result = ThreadRules.afterSend(SendVerdict.BAD_MEDIA)
+        assertFalse(result.delivered)
+        assertNotNull("D8 requires a reason, which is what removes the tap", result.refusedReason)
+    }
+
+    @Test
+    fun `a closed conversation refuses rather than inviting a retry`() {
+        // "Someone left. Nothing more goes into this thread, ever."
+        val result = ThreadRules.afterSend(SendVerdict.CLOSED)
+        assertFalse(result.delivered)
+        assertNotNull(result.refusedReason)
+    }
+
+    @Test
+    fun `exactly two verdicts mean the message is on the server`() {
+        // Written as a sweep rather than two literals: the risk being guarded is a
+        // verdict added later quietly counting as success, which would mark a message
+        // delivered that is not. A newer server is the ordinary case for a phone that
+        // has not updated, so this is reachable, not theoretical.
+        val delivered = SendVerdict.entries.filter { ThreadRules.afterSend(it).delivered }
+        assertEquals(
+            "only ACCEPTED and ALREADY_ACCEPTED may count as sent, got $delivered",
+            listOf(SendVerdict.ACCEPTED, SendVerdict.ALREADY_ACCEPTED),
+            delivered,
+        )
+    }
+
+    @Test
+    fun `no verdict produces the state a message cannot be in`() {
+        // ChatMessage's init rejects delivered=true alongside a refusal, because a
+        // message cannot both have arrived and have been refused. If a branch here
+        // ever produced that pair, the crash would happen at the bubble rather than
+        // here. Swept across every verdict so a new one is covered as it is added.
+        SendVerdict.entries.forEach { verdict ->
+            val result = ThreadRules.afterSend(verdict)
+            assertFalse(
+                "$verdict produced delivered with a refusal",
+                result.delivered && result.refusedReason != null,
+            )
+        }
     }
 
     // ------------------------------------------------------------ attachments

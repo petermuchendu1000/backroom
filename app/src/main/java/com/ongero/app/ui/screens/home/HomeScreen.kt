@@ -25,6 +25,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.Chat
 import androidx.compose.material.icons.automirrored.outlined.HelpOutline
 import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material3.AlertDialog
@@ -79,6 +80,12 @@ fun HomeScreen(
     onSetBoundaries: () -> Unit = {},
     onSettingsClick: () -> Unit = {},
     onHelpClick: () -> Unit = {},
+    /**
+     * Kept conversations. Reachable from here rather than only from a call that has
+     * just ended, because a kept conversation OUTLIVES the call it came from — that is
+     * the whole point of keeping one.
+     */
+    onConversationsClick: () -> Unit = {},
     onCallStarted: (callId: String) -> Unit = {}
 ) {
     var selectedTab by remember { mutableStateOf(HomeTab.SHARER) }
@@ -155,6 +162,12 @@ fun HomeScreen(
                 }
             },
             actions = {
+                IconButton(onClick = onConversationsClick) {
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Outlined.Chat,
+                        contentDescription = "Conversations"
+                    )
+                }
                 IconButton(onClick = onSettingsClick) {
                     Icon(
                         imageVector = Icons.Outlined.Settings,

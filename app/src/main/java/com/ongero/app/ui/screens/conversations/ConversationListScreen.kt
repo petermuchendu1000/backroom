@@ -323,4 +323,34 @@ object ConversationListMapper {
         today: java.time.LocalDate,
         zone: java.time.ZoneId = java.time.ZoneId.systemDefault(),
     ): List<ConversationItem> = rows.mapNotNull { toItem(it, myUserId, today, zone) }
+
+    /**
+     * Turn what the call returned into what the screen renders.
+     *
+     * Here rather than in the navigation graph so the screen's whole input is decided in
+     * one tested place. A `when` over ApiResult inside a composable would be a judgement
+     * that can only be checked by rendering it, which is the thing this object exists to
+     * avoid.
+     */
+    fun toState(
+        result: com.ongero.app.data.api.ApiResult<Array<com.ongero.app.data.api.ConversationRow>>,
+        myUserId: String?,
+        today: java.time.LocalDate,
+        zone: java.time.ZoneId = java.time.ZoneId.systemDefault(),
+    ): ConversationListState = when (result) {
+        is com.ongero.app.data.api.ApiResult.Ok ->
+            // An empty array is a SUCCESSFUL answer, and reaches the screen's
+            // "Nothing kept yet" state through Ready. Routing it to Failed would tell
+            // someone something went wrong when the server answered perfectly.
+            ConversationListState.Ready(toItems(result.value.toList(), myUserId, today, zone))
+
+        is com.ongero.app.data.api.ApiResult.Err -> {
+            // The rule's sentence, NOT result.message. The raw one is safe to show but
+            // describes the transport ("401", "no route to host"); the rule's describes
+            // what the person can do about it, and decides whether a retry is offered
+            // at all.
+            val failure = ConversationListRules.failure(result.failure)
+            ConversationListState.Failed(failure.message, failure.canRetry)
+        }
+    }
 }
