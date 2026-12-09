@@ -16,6 +16,21 @@ sealed interface ChatWire {
 
     /** The other person has started, or stopped, composing. */
     data class Typing(val active: Boolean) : ChatWire
+
+    /**
+     * The other person asked to move this conversation to voice.
+     *
+     * ARRIVING IS NOT CONSENTING. This frame only ever produces an invitation on this
+     * device; CallEscalation.accept is the single way past it, and only a person can
+     * call that. See the safety property at the top of CallEscalation.
+     */
+    data object VoiceRequested : ChatWire
+
+    /** They accepted the request WE sent. Still not a connection: media must follow. */
+    data object VoiceAccepted : ChatWire
+
+    /** They said no, or their request timed out at their end. */
+    data object VoiceDeclined : ChatWire
 }
 
 /**
@@ -37,8 +52,20 @@ object ChatCodec {
     private const val MARKER_SAID = 'm'
     private const val MARKER_TYPING = 't'
 
+    /**
+     * One marker for all three escalation frames, discriminated by the payload, the
+     * same shape [MARKER_TYPING] uses. One marker rather than three keeps the marker
+     * space small and makes an unrecognised escalation fall into a single `else`
+     * instead of looking like an unknown frame type.
+     */
+    private const val MARKER_VOICE = 'v'
+
     private const val TYPING_ON = "1"
     private const val TYPING_OFF = "0"
+
+    private const val VOICE_REQUEST = "r"
+    private const val VOICE_ACCEPT = "a"
+    private const val VOICE_DECLINE = "d"
 
     /**
      * The longest message that will be sent.
@@ -66,6 +93,9 @@ object ChatCodec {
     fun encode(frame: ChatWire): String = when (frame) {
         is ChatWire.Said -> MARKER_SAID + frame.text
         is ChatWire.Typing -> MARKER_TYPING + if (frame.active) TYPING_ON else TYPING_OFF
+        ChatWire.VoiceRequested -> MARKER_VOICE + VOICE_REQUEST
+        ChatWire.VoiceAccepted -> MARKER_VOICE + VOICE_ACCEPT
+        ChatWire.VoiceDeclined -> MARKER_VOICE + VOICE_DECLINE
     }
 
     /**
@@ -93,6 +123,16 @@ object ChatCodec {
             MARKER_TYPING -> when (raw.substring(1)) {
                 TYPING_ON -> ChatWire.Typing(true)
                 TYPING_OFF -> ChatWire.Typing(false)
+                else -> null
+            }
+
+            // An escalation this build does not recognise is DROPPED, not guessed.
+            // Guessing which one a newer app meant could answer a question about
+            // someone's microphone on their behalf.
+            MARKER_VOICE -> when (raw.substring(1)) {
+                VOICE_REQUEST -> ChatWire.VoiceRequested
+                VOICE_ACCEPT -> ChatWire.VoiceAccepted
+                VOICE_DECLINE -> ChatWire.VoiceDeclined
                 else -> null
             }
 

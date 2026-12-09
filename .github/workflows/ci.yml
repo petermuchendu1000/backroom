@@ -468,9 +468,10 @@ jobs:
       # count at the default log level, so "BUILD SUCCESSFUL" above does not prove
       # the suite ran. This asserts on the JUnit report Gradle writes and surfaces
       # the counts in the log. The floor is the current suite size, measured by this
-      # same script: 240 across 33 suites on this commit, of which 21 are AccountWipe,
+      # same script: 244 across 33 suites on this commit, of which 21 are AccountWipe,
       # 20 are CallClock (10 of them the outage rule that bounds a vanished peer),
-      # 15 are ConversationsApi (the send-verdict wire), 11 are ChatCodec,
+      # 15 are ConversationsApi (the send-verdict wire), 15 are ChatCodec (now
+      # including the three escalation frames and that they cannot collide),
       # 12 are CallEscalation (consent before any microphone opens), 11 are
       # MediaApi (a server fault is not a bad photo),
       # 11 are ConversationListRules (last seen, state and badge), 8 are
@@ -494,7 +495,7 @@ jobs:
       # is not hypothetical — it happened on this branch, and an unresolvable import
       # in one excluded file made all 110 tests unrunnable.
       - name: Assert the unit tests actually ran
-        run: python3 .github/scripts/assert_junit_results.py app/build/test-results/testDebugUnitTest 240
+        run: python3 .github/scripts/assert_junit_results.py app/build/test-results/testDebugUnitTest 244
 
       # The release-build guard, which nothing exercised until now.
       #

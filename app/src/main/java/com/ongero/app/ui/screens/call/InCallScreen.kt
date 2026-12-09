@@ -62,6 +62,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.ongero.app.data.chat.ChatWire
 import com.ongero.app.data.network.CallManager
 import com.ongero.app.data.network.CallMode
 import com.ongero.app.data.webrtc.WebRTCState
@@ -153,6 +154,40 @@ fun InCallScreen(
     // Observe call ID to detect when remote peer ends the call
     val currentCallId by CallManager.currentCallId.collectAsState()
     val currentRole by CallManager.currentRole.collectAsState()
+
+    // ── escalation to voice ──────────────────────────────────────────────────
+    //
+    // The STATE lives here rather than in CallManager because CallEscalation lives in
+    // the ui layer and data does not depend on ui anywhere in this codebase.
+    // CallManager carries the frames; this decides what they mean.
+    var escalation by remember {
+        mutableStateOf<CallEscalation.Escalation>(CallEscalation.Escalation.Idle)
+    }
+    val peerVoiceFrame by CallManager.peerVoiceFrame.collectAsState()
+
+    // Every peer frame goes through CallEscalation rather than being applied directly.
+    // That is the safety property: invited() is ignored unless we are Idle, so a frame
+    // cannot interrupt our own ask, and peerAccepted() moves only from Requested, so a
+    // stray or replayed accept on the wire cannot open THIS device's microphone.
+    LaunchedEffect(peerVoiceFrame) {
+        escalation = when (peerVoiceFrame) {
+            ChatWire.VoiceRequested -> CallEscalation.invited(escalation)
+            ChatWire.VoiceAccepted -> CallEscalation.peerAccepted(escalation)
+            ChatWire.VoiceDeclined -> CallEscalation.decline(escalation)
+            else -> escalation
+        }
+    }
+
+    // One second at a time, and only while something is counting. An unanswered
+    // INVITATION expires into a decline, never into an accept: silence from someone
+    // who may be unable to speak is not consent. CallEscalation.tick holds that rule;
+    // this only supplies the clock.
+    LaunchedEffect(escalation is CallEscalation.Escalation.Idle) {
+        while (escalation !is CallEscalation.Escalation.Idle) {
+            delay(1000)
+            escalation = CallEscalation.tick(escalation)
+        }
+    }
 
     // Log initial state
     Log.d("InCallScreen", "═══════════════════════════════════════════════════")
@@ -286,6 +321,25 @@ fun InCallScreen(
                     onEndCall(elapsedSeconds)
                 },
                 onEmergencyExit = { showExitDialog = true },
+                escalation = escalation,
+                onRequestVoice = {
+                    // Our own state moves first and the frame follows. If the channel
+                    // refuses the send, the request still expires through tick() into
+                    // a decline rather than sitting as Requested forever.
+                    escalation = CallEscalation.request(escalation)
+                    CallManager.sendVoiceRequest()
+                },
+                onAcceptVoice = {
+                    // Reachable only from Invited, enforced by CallEscalation.accept.
+                    // This is the one place a microphone decision is made, and it is
+                    // made by the person who owns that microphone, on their own phone.
+                    escalation = CallEscalation.accept(escalation)
+                    CallManager.sendVoiceAccept()
+                },
+                onDeclineVoice = {
+                    escalation = CallEscalation.decline(escalation)
+                    CallManager.sendVoiceDecline()
+                },
             )
         } else {
             Column(

@@ -16,6 +16,58 @@ import org.junit.Test
  */
 class ChatCodecTest {
 
+    // ── escalation frames ──────────────────────────────────────────────────────
+
+    /**
+     * The three frames that move a Quiet Mode call towards voice.
+     *
+     * Worth testing at this level because the SAFETY property depends on them being
+     * distinguishable: an accept that decoded as a request, or a decline that decoded
+     * as an accept, would move a microphone decision the wrong way. CallEscalation
+     * guards which transitions are legal; this guards that the right one arrives.
+     */
+    @Test
+    fun `each escalation frame survives the round trip`() {
+        listOf(ChatWire.VoiceRequested, ChatWire.VoiceAccepted, ChatWire.VoiceDeclined)
+            .forEach { frame ->
+                assertEquals(frame, ChatCodec.decode(ChatCodec.encode(frame)))
+            }
+    }
+
+    @Test
+    fun `the three escalation frames do not encode to the same bytes`() {
+        // Swept rather than compared pairwise, so a fourth frame added later is
+        // covered. If two of these collided, one of them would decode as the other
+        // and a decline could read as consent.
+        val encoded = listOf(
+            ChatWire.VoiceRequested,
+            ChatWire.VoiceAccepted,
+            ChatWire.VoiceDeclined,
+        ).map { ChatCodec.encode(it) }
+        assertEquals("escalation frames must be distinguishable: $encoded", 3, encoded.toSet().size)
+    }
+
+    @Test
+    fun `an escalation frame is never mistaken for something someone said`() {
+        // The failure this prevents: protocol bytes rendered into the transcript as a
+        // message. A frame that decoded to Said would put "voice" in a bubble.
+        listOf(ChatWire.VoiceRequested, ChatWire.VoiceAccepted, ChatWire.VoiceDeclined)
+            .forEach { frame ->
+                val decoded = ChatCodec.decode(ChatCodec.encode(frame))
+                assertTrue("$frame decoded as a message", decoded !is ChatWire.Said)
+            }
+    }
+
+    @Test
+    fun `an unknown escalation payload is dropped rather than guessed`() {
+        // Same rule as an unknown marker: a newer build may send something this one
+        // has never heard of, and guessing which escalation it meant could open a
+        // microphone. Null is the only safe reading.
+        assertNull(ChatCodec.decode("v"))
+        assertNull(ChatCodec.decode("vq"))
+        assertNull(ChatCodec.decode("vaccept"))
+    }
+
     // ── round trips ────────────────────────────────────────────────────────────
 
     @Test

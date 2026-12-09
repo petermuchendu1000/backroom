@@ -1061,6 +1061,31 @@ object CallManager {
         _webRTCManager?.sendChat(ChatWire.Typing(active))
     }
 
+    /**
+     * The last escalation frame the peer sent, or null.
+     *
+     * Deliberately a RAW FRAME rather than a decided state. What a request means is
+     * CallEscalation's judgement, and CallEscalation lives in the ui layer — which
+     * this file must not import, because data does not depend on ui anywhere in this
+     * codebase and starting here would be a poor place to begin.
+     *
+     * The safety property survives the split: this value can only ever become an
+     * INVITATION on this device. Nothing here opens a microphone, and
+     * CallEscalation.accept is reachable only from Invited, so a frame on the wire
+     * cannot consent on the owner's behalf.
+     */
+    private val _peerVoiceFrame = MutableStateFlow<ChatWire?>(null)
+    val peerVoiceFrame: StateFlow<ChatWire?> = _peerVoiceFrame.asStateFlow()
+
+    /** This person tapped the call icon. Returns false if the channel refused it. */
+    fun sendVoiceRequest(): Boolean = _webRTCManager?.sendChat(ChatWire.VoiceRequested) ?: false
+
+    /** This person tapped accept ON THEIR OWN PHONE. */
+    fun sendVoiceAccept(): Boolean = _webRTCManager?.sendChat(ChatWire.VoiceAccepted) ?: false
+
+    /** Either a refusal or a withdrawal; the wire does not distinguish them. */
+    fun sendVoiceDecline(): Boolean = _webRTCManager?.sendChat(ChatWire.VoiceDeclined) ?: false
+
     private fun receiveChatFrame(frame: ChatWire) {
         when (frame) {
             is ChatWire.Said -> {
@@ -1078,6 +1103,15 @@ object CallManager {
             }
 
             is ChatWire.Typing -> _remoteTyping.value = frame.active
+
+            // Surfaced, NOT acted on. Whether any of these moves anything is
+            // CallEscalation's decision, and it is made in the ui layer. Arriving is
+            // not consenting: the only thing a VoiceRequested frame can produce on
+            // this device is an invitation someone must answer themselves.
+            ChatWire.VoiceRequested,
+            ChatWire.VoiceAccepted,
+            ChatWire.VoiceDeclined,
+            -> _peerVoiceFrame.value = frame
         }
     }
 
@@ -1095,6 +1129,9 @@ object CallManager {
         _chatReady.value = false
         _currentCallMode.value = CallMode.VOICE
         lastSentTyping = false
+        // Cleared with the rest of the call. A stale request surviving into the next
+        // call would raise an invitation to talk to someone the person has never met.
+        _peerVoiceFrame.value = null
     }
 
     /**
