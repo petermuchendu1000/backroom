@@ -31,14 +31,6 @@ object ThreadCopy {
 
     const val SEND = "Send"
     const val ATTACH = "Add a photo"
-
-    /**
-     * The call icon's label. It says what tapping it STARTS, not that a call is
-     * happening: CallEscalation still requires consent before any microphone opens, and
-     * a label promising a call would misdescribe a button that opens a question.
-     */
-    const val CALL = "Ask to switch to voice"
-
     const val BACK = "Back"
 
     /**
@@ -90,20 +82,11 @@ object ThreadRules {
         )
     }
 
-    /**
-     * Whether the call icon is offered.
-     *
-     * Stated separately from [composer] rather than delegating, because it is a
-     * different question that happens to have the same answer today: typing needs a
-     * live conversation, and so does ringing someone. They are plausible to diverge —
-     * a thread could accept messages while voice is unavailable — and a delegation
-     * would hide that the day it happens.
-     *
-     * Reachability is deliberately NOT consulted. Whether the peer's device answers is
-     * the signalling layer's to discover, and a call icon that disappeared whenever
-     * someone closed the app would report presence this product does not publish.
-     */
-    fun canCall(state: State): Boolean = state == State.KEPT
+    // THERE IS DELIBERATELY NO canCall HERE. One existed and was removed: nothing in
+    // this product can ring a specific person. Calls arrive from anonymous matching,
+    // and CallEscalation's icon escalates a LIVE call rather than starting one. A rule
+    // answering "may this thread be called" would be answering a question the transport
+    // cannot act on, and the screen would grow a button to match it.
 
     /**
      * Whether an attachment may be started.

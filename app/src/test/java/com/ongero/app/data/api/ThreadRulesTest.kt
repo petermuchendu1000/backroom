@@ -70,15 +70,10 @@ class ThreadRulesTest {
         assertEquals("notices must be distinguishable: $notices", 3, notices.toSet().size)
     }
 
-    // ------------------------------------------------------------- call icon
-
-    @Test
-    fun `the call icon is offered only on a live conversation`() {
-        assertTrue(ThreadRules.canCall(State.KEPT))
-        assertFalse("a thread that ended cannot be called", ThreadRules.canCall(State.GONE))
-        assertFalse("nobody has kept this yet", ThreadRules.canCall(State.PENDING_KEEP))
-        assertFalse("fail closed on an unknown state", ThreadRules.canCall(State.UNKNOWN))
-    }
+    // There is no call test, because there is no call. ThreadRules.canCall existed
+    // briefly and was removed along with the icon it justified: no part of this product
+    // can ring a specific person, so the rule was answering a question the transport
+    // cannot act on. See the note where the icon used to be in ThreadScreen.
 
     // ----------------------------------------------------------- send verdicts
 

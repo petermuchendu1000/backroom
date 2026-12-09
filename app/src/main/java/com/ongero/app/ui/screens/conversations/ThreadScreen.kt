@@ -17,7 +17,6 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.outlined.AddPhotoAlternate
-import androidx.compose.material.icons.outlined.Call
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -68,7 +67,6 @@ fun ThreadScreen(
     onSend: () -> Unit,
     onRetry: (ChatMessage) -> Unit = {},
     onAttach: () -> Unit = {},
-    onCall: () -> Unit = {},
     onBack: () -> Unit = {},
 ) {
     val composer = ThreadRules.composer(state)
@@ -85,17 +83,21 @@ fun ThreadScreen(
                     Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = ThreadCopy.BACK)
                 }
             },
-            actions = {
-                // Absent, not disabled, on a thread that cannot be called. A greyed-out
-                // call button on a conversation someone has left invites a tap that can
-                // only ever refuse, and reads as the other person being unavailable
-                // right now rather than gone.
-                if (ThreadRules.canCall(state)) {
-                    IconButton(onClick = onCall) {
-                        Icon(Icons.Outlined.Call, contentDescription = ThreadCopy.CALL)
-                    }
-                }
-            },
+            // NO CALL ICON, and this is the second answer to that question rather than
+            // an omission. One was added here and then removed: there is no way to call
+            // a specific person in this product. Calls arrive from anonymous matching
+            // (SignalingClient's matchMade), and nothing in the client, the
+            // conversations API or the Go signalling server can ring a known peer --
+            // searched for startCall/callUser/requestCall/initiateCall and found none.
+            //
+            // CallEscalation's icon is a DIFFERENT thing: it escalates a LIVE Quiet Mode
+            // call to voice, and its canRequest requires callState == CONNECTED and an
+            // open data channel. Neither holds here, where there is no call at all.
+            //
+            // Putting one back means building a direct-call path, which is a product
+            // decision before it is an engineering one: a button that rings a specific
+            // anonymous person is a channel for pressure, on a product whose users chose
+            // text precisely because speaking was not available to them.
         )
 
         Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
