@@ -1079,6 +1079,41 @@ object CallManager {
     }
 
     /**
+     * Send a photo that is ALREADY on the server.
+     *
+     * The bytes go up over HTTPS through MediaApi first; this carries only the id, for
+     * the reason MediaApi gives for splitting them: the bytes are the slow part, and a
+     * frame that carried them would have to be retried whole over a data channel that
+     * is not built for it.
+     *
+     * [caption] may be empty. ChatMessage accepts that only because mediaId is present,
+     * which is the invariant mirroring 007's CHECK.
+     *
+     * No caller yet: the picker is the remaining half of task 41. Kept here rather than
+     * in that change because the receive side exists now, and a protocol with one
+     * direction implemented is harder to reason about than one with both.
+     */
+    fun sendPhoto(mediaId: String, caption: String = ""): Boolean {
+        val webrtc = _webRTCManager
+        val sent = webrtc?.sendChat(ChatWire.Photo(mediaId, caption)) ?: false
+        if (webrtc == null) {
+            Log.e(TAG, "❌ sendPhoto with no WebRTCManager — the photo was NOT sent")
+        }
+
+        _chatMessages.value = _chatMessages.value + ChatMessage(
+            id = nextChatId++,
+            text = caption,
+            fromMe = true,
+            atMillis = System.currentTimeMillis(),
+            delivered = sent,
+            mediaId = mediaId,
+        )
+
+        setTyping(false)
+        return sent
+    }
+
+    /**
      * The last escalation frame the peer sent, or null.
      *
      * Deliberately a RAW FRAME rather than a decided state. What a request means is
@@ -1117,6 +1152,22 @@ object CallManager {
                     atMillis = System.currentTimeMillis(),
                 )
                 Log.d(TAG, "💬 message received (${frame.text.length} chars)")
+            }
+
+            is ChatWire.Photo -> {
+                // Same reasoning as Said: a photo arriving means they are no longer
+                // composing. The caption may be empty, and ChatMessage allows that
+                // only because a mediaId is present — the invariant that mirrors
+                // 007's CHECK.
+                _remoteTyping.value = false
+                _chatMessages.value = _chatMessages.value + ChatMessage(
+                    id = nextChatId++,
+                    text = frame.caption,
+                    fromMe = false,
+                    atMillis = System.currentTimeMillis(),
+                    mediaId = frame.mediaId,
+                )
+                Log.d(TAG, "🖼 photo received (caption ${frame.caption.length} chars)")
             }
 
             is ChatWire.Typing -> _remoteTyping.value = frame.active

@@ -31,6 +31,15 @@ sealed interface ChatWire {
 
     /** They said no, or their request timed out at their end. */
     data object VoiceDeclined : ChatWire
+
+    /**
+     * A photo, by reference. The bytes went up over HTTPS; this carries only the id.
+     *
+     * [caption] may be empty: 007_chat_threads.sql allows a message with a media id and
+     * no body, so the wire has to as well, or a photo sent with no words would be
+     * unrepresentable on one path and fine on the other.
+     */
+    data class Photo(val mediaId: String, val caption: String = "") : ChatWire
 }
 
 /**
@@ -59,6 +68,19 @@ object ChatCodec {
      * instead of looking like an unknown frame type.
      */
     private const val MARKER_VOICE = 'v'
+
+    /**
+     * A photo, carried as an id and an optional caption.
+     *
+     * The two are separated by a NEWLINE, and that choice is what keeps the format's
+     * one virtue intact. A media id is a uuid and cannot contain a newline, so the
+     * FIRST newline always ends it and everything after is the caption exactly as
+     * typed — quotes, emoji, blank lines and all. Any other separator, or an escaping
+     * scheme, could corrupt the words someone wrote under a photo, which is the same
+     * class of bug the marker-byte format exists to avoid.
+     */
+    private const val MARKER_PHOTO = 'p'
+    private const val PHOTO_SEPARATOR = '\n'
 
     private const val TYPING_ON = "1"
     private const val TYPING_OFF = "0"
@@ -96,6 +118,14 @@ object ChatCodec {
         ChatWire.VoiceRequested -> MARKER_VOICE + VOICE_REQUEST
         ChatWire.VoiceAccepted -> MARKER_VOICE + VOICE_ACCEPT
         ChatWire.VoiceDeclined -> MARKER_VOICE + VOICE_DECLINE
+        // No separator at all when there is no caption, so a photo sent without words
+        // does not travel with a trailing newline that round-trips into an empty line.
+        is ChatWire.Photo ->
+            if (frame.caption.isEmpty()) {
+                MARKER_PHOTO + frame.mediaId
+            } else {
+                MARKER_PHOTO + frame.mediaId + PHOTO_SEPARATOR + frame.caption
+            }
     }
 
     /**
@@ -129,6 +159,23 @@ object ChatCodec {
             // An escalation this build does not recognise is DROPPED, not guessed.
             // Guessing which one a newer app meant could answer a question about
             // someone's microphone on their behalf.
+            MARKER_PHOTO -> {
+                val payload = raw.substring(1)
+                val split = payload.indexOf(PHOTO_SEPARATOR)
+                val id = if (split < 0) payload else payload.substring(0, split)
+                val caption = if (split < 0) "" else payload.substring(split + 1)
+
+                // An id that is blank, or that contains whitespace, is not a uuid and
+                // references nothing. Drawing a bubble for it would point at a photo
+                // that does not exist. The caption is capped but NOT trimmed: trimming
+                // would silently edit what someone wrote.
+                if (id.isBlank() || id.any { it.isWhitespace() }) {
+                    null
+                } else {
+                    ChatWire.Photo(id, caption.take(MAX_MESSAGE_CHARS))
+                }
+            }
+
             MARKER_VOICE -> when (raw.substring(1)) {
                 VOICE_REQUEST -> ChatWire.VoiceRequested
                 VOICE_ACCEPT -> ChatWire.VoiceAccepted

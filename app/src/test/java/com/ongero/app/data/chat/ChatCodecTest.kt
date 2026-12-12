@@ -16,6 +16,49 @@ import org.junit.Test
  */
 class ChatCodecTest {
 
+    // ── photos ─────────────────────────────────────────────────────────────────
+
+    private val anId = "7f1c2b9a-0000-4000-8000-00000000abcd"
+
+    @Test
+    fun `a photo with a caption survives the round trip`() {
+        val frame = ChatWire.Photo(anId, "This is the one I meant.")
+        assertEquals(frame, ChatCodec.decode(ChatCodec.encode(frame)))
+    }
+
+    @Test
+    fun `a photo with no caption survives the round trip`() {
+        // 007 allows a media row with no body, so a photo sent with no words has to be
+        // representable here too. If it were not, the same message would be legal on
+        // the REST path and impossible on the data channel.
+        val frame = ChatWire.Photo(anId)
+        assertEquals(frame, ChatCodec.decode(ChatCodec.encode(frame)))
+    }
+
+    @Test
+    fun `a caption keeps its newlines, because the id cannot contain one`() {
+        // This is why the separator is a newline and why nothing is escaped: the id is
+        // a uuid, so the FIRST newline always ends it and everything after is the
+        // caption exactly as typed. An escaping scheme here could corrupt what someone
+        // wrote under a photo, which is the same class of bug the whole format avoids.
+        val frame = ChatWire.Photo(anId, "Top line\nbottom line\n\nand another")
+        assertEquals(frame, ChatCodec.decode(ChatCodec.encode(frame)))
+    }
+
+    @Test
+    fun `a photo frame is never mistaken for something someone said`() {
+        val decoded = ChatCodec.decode(ChatCodec.encode(ChatWire.Photo(anId, "hi")))
+        assertTrue("a photo decoded as a message", decoded !is ChatWire.Said)
+    }
+
+    @Test
+    fun `a photo frame with no id at all is dropped`() {
+        // An empty id references nothing. Rendering it would draw a bubble pointing at
+        // a photo that does not exist, which is worse than dropping the frame.
+        assertNull(ChatCodec.decode("p"))
+        assertNull(ChatCodec.decode("p\ncaption with no id"))
+    }
+
     // ── escalation frames ──────────────────────────────────────────────────────
 
     /**

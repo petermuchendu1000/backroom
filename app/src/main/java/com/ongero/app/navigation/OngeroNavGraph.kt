@@ -546,9 +546,12 @@ fun OngeroNavGraph(
             // cannot drift. The bubble is drawn undelivered FIRST and corrected by the
             // verdict: drawing it as sent and downgrading later would show a delivered
             // message that never arrived.
-            val sendText: (Long, String) -> Unit = { n, body ->
+            // Takes a mediaId as well as words, because POST /messages has carried one
+            // since 007 and a photo on this path needs no new transport — only a
+            // picker, which is the rest of task 41. Null for an ordinary message.
+            val sendText: (Long, String, String?) -> Unit = { n, body, mediaId ->
                 scope.launch {
-                    when (val sent = threadDeps.second.send(conversationId, n, body)) {
+                    when (val sent = threadDeps.second.send(conversationId, n, body, mediaId)) {
                         is ApiResult.Ok -> {
                             val outcome = ThreadRules.afterSend(sent.value.verdict)
                             messages = messages.map { existing ->
@@ -593,7 +596,7 @@ fun OngeroNavGraph(
                             delivered = false,
                         )
                         draft = ""
-                        sendText(n, body)
+                        sendText(n, body, null)
                     }
                 },
                 onRetry = { message ->
@@ -607,7 +610,9 @@ fun OngeroNavGraph(
                             it
                         }
                     }
-                    sendText(n, message.text)
+                    // Carries the mediaId through, so retrying a photo re-sends the
+                    // photo rather than silently degrading it to its caption.
+                    sendText(n, message.text, message.mediaId)
                 },
                 onBack = { navController.popBackStack() },
             )
